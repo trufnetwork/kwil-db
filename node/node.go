@@ -684,8 +684,11 @@ func (n *Node) BlockHeight() int64 {
 	return height
 }
 
+// ConsensusParams returns the network parameters as of the last committed
+// block. It is called only from RPC services, so it does not wait for a block
+// that is executing.
 func (n *Node) ConsensusParams() *ktypes.NetworkParameters {
-	return n.ce.ConsensusParams()
+	return n.bp.CommittedConsensusParams()
 }
 
 func (n *Node) AbortBlockExecution(height int64, txIDs []types.Hash) error {

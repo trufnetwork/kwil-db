@@ -58,6 +58,10 @@ type BlockProcessor interface {
 
 	GetValidators() []*ktypes.Validator
 	ConsensusParams() *ktypes.NetworkParameters
+	// CommittedConsensusParams returns the network parameters as of the last
+	// committed block without waiting for a block that is executing. It is
+	// for readers outside consensus, such as node status for RPC.
+	CommittedConsensusParams() *ktypes.NetworkParameters
 
 	BlockExecutionStatus() *ktypes.BlockExecutionStatus
 	HasEvents() bool

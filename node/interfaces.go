@@ -44,6 +44,9 @@ type ConsensusEngine interface {
 type BlockProcessor interface {
 	GetValidators() []*ktypes.Validator
 	SubscribeValidators() <-chan []*ktypes.Validator
+	// CommittedConsensusParams returns the network parameters as of the last
+	// committed block without waiting for a block that is executing.
+	CommittedConsensusParams() *ktypes.NetworkParameters
 }
 
 type SnapshotStore interface {

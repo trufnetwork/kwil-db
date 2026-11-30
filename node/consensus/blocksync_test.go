@@ -274,6 +274,12 @@ func (bp *testBlockProcessor) ConsensusParams() *ktypes.NetworkParameters {
 	}
 	return &ktypes.NetworkParameters{}
 }
+func (bp *testBlockProcessor) CommittedConsensusParams() *ktypes.NetworkParameters {
+	if bp.params != nil {
+		return bp.params
+	}
+	return &ktypes.NetworkParameters{}
+}
 func (bp *testBlockProcessor) BlockExecutionStatus() *ktypes.BlockExecutionStatus {
 	return &ktypes.BlockExecutionStatus{}
 }
