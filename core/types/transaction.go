@@ -171,6 +171,10 @@ Nonce: %d
 Kwil Chain ID: %s
 `
 
+// txMsgToSignTmplLine is txMsgToSignTmplV0 on a single line, with the fields
+// separated by " | ". It takes the same arguments in the same order.
+const txMsgToSignTmplLine = "%s | PayloadType: %s | PayloadDigest: %x | Fee: %s | Nonce: %d | Kwil Chain ID: %s"
+
 // SignedMsgSerializationType is the type of serialization performed on a
 // transaction body(in signing and verification)
 // The main reason we need this is that this type could also to used as the
@@ -185,10 +189,19 @@ Kwil Chain ID: %s
 // `signedMsgTmpl` for personal_sign, or `domain` for eip712, this type could
 // be used to distinguish the different versions.
 //
+// The known types are:
+//   - `SignedMsgConcat` ("concat"): a multi-line human-readable message. It is
+//     the default for the `client` package.
+//   - `SignedMsgConcatLine` ("concat_line"): the same fields as "concat" on a
+//     single line of printable ASCII. Use it for wallets that warn about
+//     newlines or other control characters in a message to sign.
+//   - `SignedMsgDirect` ("direct"): the hash of the serialized transaction
+//     body, used by node transactions.
+//
 // NOTE:
 // The valid combination of 2.) and 3.) are:
-//   - `SignedMsgConcat` + `PersonalSigner/CometBftSigner/NearSigner`, which is
-//     the default for the `client` package
+//   - `SignedMsgConcat` or `SignedMsgConcatLine` +
+//     `EthPersonalSigner/Secp256k1Signer/Ed25519Signer`
 //   - `SignedMsgEip712` + `Eip712Signer`
 type SignedMsgSerializationType string
 
@@ -201,10 +214,16 @@ const (
 	// it needs a signer that signs
 	SignedMsgConcat SignedMsgSerializationType = "concat"
 
+	// SignedMsgConcatLine is SignedMsgConcat on a single line. Every byte of
+	// the message must be printable ASCII (0x20 to 0x7E), so a description
+	// with a newline, another control character or a non-ASCII character
+	// cannot be serialized with it.
+	SignedMsgConcatLine SignedMsgSerializationType = "concat_line"
+
 	SignedMsgDirect SignedMsgSerializationType = "direct"
 
 	// DefaultSignedMsgSerType is the default serialization type
-	// It's `concat` for now, since it's the only one known works for every signer
+	// It stays `concat` until every node accepts `concat_line`.
 	DefaultSignedMsgSerType = SignedMsgConcat
 )
 
@@ -295,6 +314,24 @@ func (t *TransactionBody) SerializeMsg(mst SignedMsgSerializationType) ([]byte, 
 			t.Fee.String(),
 			t.Nonce,
 			t.ChainID)
+		return []byte(msgStr), nil
+	case SignedMsgConcatLine:
+		// The fields of SignedMsgConcat on one line (txMsgToSignTmplLine).
+		payloadHash := HashBytes(t.Payload)
+		payloadDigest := payloadHash[:20]
+		msgStr := fmt.Sprintf(txMsgToSignTmplLine,
+			t.Description,
+			t.PayloadType.String(),
+			payloadDigest,
+			t.Fee.String(),
+			t.Nonce,
+			t.ChainID)
+		for i := range len(msgStr) {
+			if c := msgStr[i]; c < 0x20 || c > 0x7e {
+				return nil, fmt.Errorf("%s message has a byte that is not printable ASCII at offset %d: 0x%02x",
+					SignedMsgConcatLine, i, c)
+			}
+		}
 		return []byte(msgStr), nil
 	}
 	return nil, errors.New("invalid serialization type")
