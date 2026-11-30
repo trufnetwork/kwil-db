@@ -111,10 +111,16 @@ func TestListWalletRewards(t *testing.T) {
 
 	// TEST: Call list_wallet_rewards via Engine.Call
 	engineCtx := &common.EngineContext{TxContext: &common.TxContext{Ctx: ctx, Caller: defaultCaller}}
+	info, ok := _SINGLETON.instances.Get(*instanceID)
+	require.True(t, ok)
 	var results [][]any
 	_, err = app.Engine.Call(engineCtx, app.DB, RewardMetaExtensionName, "list_wallet_rewards",
 		[]any{instanceID, wallet.String(), false}, // with_pending=false
 		func(row *common.Row) error {
+			// the method does not hold the instance lock while the
+			// caller's code runs, so block code could change the instance
+			require.True(t, info.mu.TryLock(), "the instance lock is held while the caller's code runs")
+			info.mu.Unlock()
 			results = append(results, row.Values)
 			return nil
 		},

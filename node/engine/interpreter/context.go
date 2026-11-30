@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/decred/dcrd/container/lru"
 	"github.com/trufnetwork/kwil-db/common"
@@ -632,6 +633,10 @@ func (e *executionContext) getValues(names []string) ([]Value, error) {
 // a statement prepared for a read-only call is never run in a context that
 // may change state.
 func (e *executionContext) prepareQuery(sql string) (pgSql string, plan *logical.AnalyzedPlan, args []Value, err error) {
+	if e.interpreter.readOnly {
+		return e.prepareSnapshotQuery(sql)
+	}
+
 	legacy, legacyErr := e.prepareLegacy(sql)
 	if e.legacySQL() {
 		if legacyErr != nil {
@@ -656,6 +661,45 @@ func (e *executionContext) prepareQuery(sql string) (pgSql string, plan *logical
 	}
 
 	return e.bind(cached)
+}
+
+// prepareSnapshotQuery prepares a query for a call on a read-only snapshot
+// (see readOnlyCopy). Every context on a snapshot is read-only, so it does
+// what prepareQuery does for a read-only context: it prepares the statement
+// for the legacy cache, ignoring the result, and runs the read-only form. It
+// reads and writes the shared statement cache only while useStatementCache
+// allows it. Otherwise it prepares the read-only form without reading or
+// writing the cache, and leaves the legacy cache alone.
+func (e *executionContext) prepareSnapshotQuery(sql string) (string, *logical.AnalyzedPlan, []Value, error) {
+	var stmt *preparedStatement
+	var err error
+	used := e.interpreter.useStatementCache(func() {
+		_, _ = e.prepareLegacy(sql)
+
+		key := preparedKey{
+			namespace:      e.scope.namespace,
+			sql:            sql,
+			canMutateState: e.canMutateState,
+		}
+
+		cached, ok := statementCache.get(key)
+		if !ok {
+			cached, err = e.newPreparedStatement(sql, false)
+			if err != nil {
+				return
+			}
+			statementCache.set(key, cached)
+		}
+		stmt = cached
+	})
+	if !used {
+		stmt, err = e.newPreparedStatement(sql, false)
+	}
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	return e.bind(stmt)
 }
 
 // prepareLegacy returns the statement that releases before the SQL generator
@@ -842,6 +886,21 @@ type preparedStatements struct {
 	// statement and limited to 1000, like the cache of the releases before
 	// the SQL generator upgrade.
 	legacy *lru.Map[[2]string, *preparedStatement]
+
+	// mu guards gen.
+	mu sync.Mutex
+	// gen is the generation of the cache. It goes up each time the cache is
+	// cleared, which is each time a schema change is made, so a read-only
+	// snapshot can tell whether the cached statements were planned against
+	// its schema (see useStatementCache).
+	gen uint64
+}
+
+// generation returns the generation of the cache.
+func (p *preparedStatements) generation() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.gen
 }
 
 // get gets a prepared statement from the cache.
@@ -864,8 +923,11 @@ func (p *preparedStatements) setLegacy(namespace, query string, stmt *preparedSt
 	p.legacy.Put([2]string{namespace, query}, stmt)
 }
 
-// clear clears the cache namespace.
+// clear clears the cache namespace and starts a new generation.
 func (p *preparedStatements) clear() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gen++
 	p.cache.Clear()
 	p.legacy.Clear()
 }

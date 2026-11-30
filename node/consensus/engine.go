@@ -501,7 +501,9 @@ func (ce *ConsensusEngine) close() {
 }
 
 func (ce *ConsensusEngine) Status() *ktypes.NodeStatus {
-	params := ce.blockProcessor.ConsensusParams()
+	// Status is read by RPC, so it takes the committed parameters, which do
+	// not wait for a block that is executing.
+	params := ce.blockProcessor.CommittedConsensusParams()
 	ce.stateInfo.mtx.RLock()
 	defer ce.stateInfo.mtx.RUnlock()
 	lc := ce.stateInfo.lastCommit

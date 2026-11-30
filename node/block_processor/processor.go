@@ -49,6 +49,11 @@ type BlockProcessor struct {
 	chainCtx    *common.ChainContext
 	stateHashes *StateHashes
 
+	// committed holds a copy of the network parameters as of the last
+	// committed block. RPC readers load it without taking mtx, so they do not
+	// wait for a block that is executing. See publishParams.
+	committed atomic.Pointer[ktypes.NetworkParameters]
+
 	status   *blockExecStatus
 	statusMu sync.RWMutex // very granular mutex to protect access to the block execution status
 
@@ -172,7 +177,23 @@ func NewBlockProcessor(ctx context.Context, db DB, txapp TxApp, accounts Account
 		return nil, fmt.Errorf("failed to commit the outer tx: %w", err)
 	}
 
+	bp.publishParams()
+
 	return bp, nil
+}
+
+// publishParams stores a copy of the current network parameters as the
+// committed parameters that CommittedConsensusParams returns. It is called
+// only where the parameters of a committed state become current: at startup,
+// after the genesis commit, after a block commit and after a rollback. It is
+// never called during block execution, so in-place changes that a block makes
+// to the parameters stay hidden from RPC readers until that block commits.
+func (bp *BlockProcessor) publishParams() {
+	if bp.chainCtx == nil || bp.chainCtx.NetworkParameters == nil {
+		bp.committed.Store(nil)
+		return
+	}
+	bp.committed.Store(bp.chainCtx.NetworkParameters.Clone())
 }
 
 func (bp *BlockProcessor) SetCallbackFns(broadcastFn BroadcastTxFn, addPeer, removePeer func(string) error) {
@@ -223,6 +244,7 @@ func (bp *BlockProcessor) Rollback(ctx context.Context, height int64, appHash kt
 	}
 	bp.chainCtx.NetworkParameters = networkParams
 	bp.chainCtx.NetworkUpdates = ktypes.ParamUpdates{}
+	bp.publishParams()
 
 	// Rollback internal state updates to the validators, accounts and mempool.
 	bp.txapp.Rollback()
@@ -349,6 +371,7 @@ func (bp *BlockProcessor) InitChain(ctx context.Context) (int64, []byte, error) 
 	if err := genesisTx.Commit(ctx); err != nil {
 		return -1, nil, fmt.Errorf("genesis transaction commit failed: %w", err)
 	}
+	bp.publishParams()
 
 	bp.announceValidators()
 
@@ -708,6 +731,7 @@ func (bp *BlockProcessor) Commit(ctx context.Context, req *ktypes.CommitRequest)
 	// Update the active network parameters for the updates that were just committed.
 	ktypes.MergeUpdates(bp.chainCtx.NetworkParameters, bp.chainCtx.NetworkUpdates) // noop if no updates
 	bp.chainCtx.NetworkUpdates = ktypes.ParamUpdates{}
+	bp.publishParams()
 
 	// Commit pending changes to txapp state i.e. validators, accounts, mempool acct cache.
 	if err := bp.txapp.Commit(); err != nil {
@@ -1010,8 +1034,22 @@ func (bp *BlockProcessor) ConsensusParams() *ktypes.NetworkParameters {
 	return bp.chainCtx.NetworkParameters.Clone()
 }
 
+// CommittedConsensusParams returns a copy of the network parameters as of the
+// last committed block, or nil if none are known yet. Unlike ConsensusParams,
+// it does not wait for a block that is executing, so it is meant for RPC
+// readers. Consensus code must use ConsensusParams.
+func (bp *BlockProcessor) CommittedConsensusParams() *ktypes.NetworkParameters {
+	params := bp.committed.Load()
+	if params == nil {
+		return nil
+	}
+	return params.Clone()
+}
+
+// GetMigrationMetadata returns the migration metadata for the migration status
+// of the last committed block. It is called only from RPC.
 func (bp *BlockProcessor) GetMigrationMetadata(ctx context.Context) (*ktypes.MigrationMetadata, error) {
-	networkParams := bp.ConsensusParams()
+	networkParams := bp.CommittedConsensusParams()
 	if networkParams == nil {
 		return nil, fmt.Errorf("network parameters not found, node is still booting up, try again later")
 	}

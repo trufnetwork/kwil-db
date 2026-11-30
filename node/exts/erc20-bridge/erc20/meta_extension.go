@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/decred/dcrd/container/lru"
@@ -755,8 +756,10 @@ func init() {
 								return fmt.Errorf("reward extension with id %s not found", id)
 							}
 
+							// Read the values under the instance's read lock and
+							// release it before calling resultFn, so the caller's
+							// code does not run while the lock is held.
 							info.mu.RLock()
-							defer info.mu.RUnlock()
 
 							// these values can be null if the extension is not synced
 							var erc20Address *string
@@ -768,12 +771,18 @@ func init() {
 							if info.synced {
 								erc20Addr := info.syncedRewardData.Erc20Address.Hex()
 								erc20Address = &erc20Addr
-								decimals = &info.syncedRewardData.Erc20Decimals
-								ownedBalance = info.ownedBalance
-								syncedAt = &info.syncedAt
+								dec := info.syncedRewardData.Erc20Decimals
+								decimals = &dec
+								if info.ownedBalance != nil {
+									// a copy, as rewardExtensionInfo.copy makes,
+									// so resultFn gets no pointer into the instance
+									ownedBalance = types.MustParseDecimalExplicit(info.ownedBalance.String(), 78, 0)
+								}
+								at := info.syncedAt
+								syncedAt = &at
 							}
 
-							return resultFn([]any{
+							row := []any{
 								info.userProvidedData.ChainInfo.Name.String(),
 								info.userProvidedData.EscrowAddress.Hex(),
 								dur.String(),
@@ -783,7 +792,10 @@ func init() {
 								info.synced,
 								syncedAt,
 								info.active,
-							})
+							}
+							info.mu.RUnlock()
+
+							return resultFn(row)
 						},
 					},
 					{
@@ -821,9 +833,25 @@ func init() {
 						},
 						AccessModifiers: []precompiles.Modifier{precompiles.PUBLIC, precompiles.VIEW},
 						Handler: func(ctx *common.EngineContext, app *common.App, inputs []any, resultFn func([]any) error) error {
-							return getSingleton().ForEachInstance(true, func(id *types.UUID, info *rewardExtensionInfo) error {
-								return resultFn([]any{id, info.userProvidedData.ChainInfo.Name.String(), info.userProvidedData.EscrowAddress.Hex()})
+							// Collect the rows under the map's read lock, then
+							// call resultFn for each with no lock held. ID,
+							// ChainInfo and EscrowAddress do not change once an
+							// instance is created.
+							var rows [][]any
+							err := getSingleton().ForEachInstance(true, func(id *types.UUID, info *rewardExtensionInfo) error {
+								rows = append(rows, []any{id, info.userProvidedData.ChainInfo.Name.String(), info.userProvidedData.EscrowAddress.Hex()})
+								return nil
 							})
+							if err != nil {
+								return err
+							}
+
+							for _, row := range rows {
+								if err := resultFn(row); err != nil {
+									return err
+								}
+							}
+							return nil
 						},
 					},
 					{
@@ -1120,9 +1148,10 @@ func init() {
 							}
 
 							info.mu.RLock()
-							defer info.mu.RUnlock()
+							decimals := info.syncedRewardData.Erc20Decimals
+							info.mu.RUnlock()
 
-							return resultFn([]any{info.syncedRewardData.Erc20Decimals})
+							return resultFn([]any{decimals})
 						},
 					},
 					{
@@ -1148,9 +1177,10 @@ func init() {
 							}
 
 							info.mu.RLock()
-							defer info.mu.RUnlock()
+							decimals := info.syncedRewardData.Erc20Decimals
+							info.mu.RUnlock()
 
-							scaled, err := scaleDownUint256(amount, uint16(info.syncedRewardData.Erc20Decimals))
+							scaled, err := scaleDownUint256(amount, uint16(decimals))
 							if err != nil {
 								return err
 							}
@@ -1181,14 +1211,15 @@ func init() {
 							}
 
 							info.mu.RLock()
-							defer info.mu.RUnlock()
+							decimals := info.syncedRewardData.Erc20Decimals
+							info.mu.RUnlock()
 
-							parsed, err := types.ParseDecimalExplicit(amount, 78, uint16(info.syncedRewardData.Erc20Decimals))
+							parsed, err := types.ParseDecimalExplicit(amount, 78, uint16(decimals))
 							if err != nil {
 								return err
 							}
 
-							scaled, err := scaleUpUint256(parsed, uint16(info.syncedRewardData.Erc20Decimals))
+							scaled, err := scaleUpUint256(parsed, uint16(decimals))
 							if err != nil {
 								return err
 							}
@@ -1532,8 +1563,15 @@ func init() {
 								return err
 							}
 
+							// Copy the fields used below, which do not change once
+							// the instance is created, and release the lock before
+							// any SQL runs or resultFn is called.
 							info.mu.RLock()
-							defer info.mu.RUnlock()
+							chainName := info.ChainInfo.Name.String()
+							chainID := info.ChainInfo.ID
+							escrowHex := info.EscrowAddress.Hex()
+							escrowStr := info.EscrowAddress.String()
+							info.mu.RUnlock()
 
 							var epochs []*Epoch
 							err = getWalletEpochs(ctx.TxContext.Ctx, app, id, walletAddr, pending, func(e *Epoch) error {
@@ -1554,7 +1592,7 @@ func init() {
 								if !ok {
 									var b32Hash [32]byte
 									copy(b32Hash[:], epoch.BlockHash)
-									_, jsonTree, root, _, err = genMerkleTreeForEpoch(ctx.TxContext.Ctx, app, epoch.ID, info.EscrowAddress.Hex(), b32Hash)
+									_, jsonTree, root, _, err = genMerkleTreeForEpoch(ctx.TxContext.Ctx, app, epoch.ID, escrowHex, b32Hash)
 									if err != nil {
 										return err
 									}
@@ -1582,9 +1620,9 @@ func init() {
 									return fmt.Errorf("get epoch signatures: %w", err)
 								}
 
-								err = resultFn([]any{info.ChainInfo.Name.String(),
-									info.ChainInfo.ID,
-									info.EscrowAddress.String(),
+								err = resultFn([]any{chainName,
+									chainID,
+									escrowStr,
 									epoch.EndHeight,
 									walletAddr.String(),
 									uint256Amt,
@@ -2420,11 +2458,51 @@ type Epoch struct {
 
 type extensionInfo struct {
 	// instances tracks all child reward extensions
-	instances *syncmap.Map[types.UUID, *rewardExtensionInfo]
+	instances *instanceMap
 }
 
-func newInstanceMap() *syncmap.Map[types.UUID, *rewardExtensionInfo] {
-	return syncmap.New[types.UUID, *rewardExtensionInfo]()
+// instanceMap is the map of reward instances. Apply replaces the whole map
+// while view handlers may be reading it, so the map is held behind an atomic
+// pointer and every method loads it once.
+//
+// Locking rule: only block code (and OnStart, at startup or when a block runs
+// USE) takes a rewardExtensionInfo's mu.Lock or the write lock of this map
+// (Set and Exclusive). Block code may hold read locks across engine calls and
+// SQL. View handlers take only read locks, and never hold them across SQL or
+// their result callback, so a block never waits on a view for these locks.
+// This relies on read-only calls being unable to run USE, which the engine
+// refuses on read-only calls. The mutable fields of an instance
+// (DistributionPeriod, active, synced, syncedAt, syncedRewardData,
+// ownedBalance, currentEpoch) are read under its read lock; only ID,
+// ChainInfo and EscrowAddress are fixed once the instance is created.
+type instanceMap struct {
+	p atomic.Pointer[syncmap.Map[types.UUID, *rewardExtensionInfo]]
+}
+
+func newInstanceMap() *instanceMap {
+	m := &instanceMap{}
+	m.p.Store(syncmap.New[types.UUID, *rewardExtensionInfo]())
+	return m
+}
+
+// Get gets an instance by its ID.
+func (m *instanceMap) Get(id types.UUID) (*rewardExtensionInfo, bool) {
+	return m.p.Load().Get(id)
+}
+
+// Set sets an instance.
+func (m *instanceMap) Set(id types.UUID, info *rewardExtensionInfo) {
+	m.p.Load().Set(id, info)
+}
+
+// Exclusive calls f with the map under its write lock.
+func (m *instanceMap) Exclusive(f func(map[types.UUID]*rewardExtensionInfo)) {
+	m.p.Load().Exclusive(f)
+}
+
+// ExclusiveRead calls f with the map under its read lock.
+func (m *instanceMap) ExclusiveRead(f func(map[types.UUID]*rewardExtensionInfo)) {
+	m.p.Load().ExclusiveRead(f)
 }
 
 // Copy implements the precompiles.Cache interface.
@@ -2445,9 +2523,11 @@ func (e *extensionInfo) Copy() precompiles.Cache {
 	}
 }
 
+// Apply implements the precompiles.Cache interface. It makes the copied map
+// the live one.
 func (e *extensionInfo) Apply(v precompiles.Cache) {
 	info := v.(*extensionInfo)
-	e.instances = info.instances
+	e.instances.p.Store(info.instances.p.Load())
 }
 
 // ForEachInstance deterministically iterates over all instances of the extension.

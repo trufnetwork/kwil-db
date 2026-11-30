@@ -35,42 +35,90 @@ type ThreadSafeInterpreter struct {
 	i  *baseInterpreter
 }
 
-// lock locks the interpreter with either a read or write lock, depending on the access mode of the database.
-func (t *ThreadSafeInterpreter) lock(db sql.DB) (unlock func(), err error) {
+// isReadOnly reports whether db is a read-only database.
+func isReadOnly(db sql.DB) (bool, error) {
 	am, ok := db.(sql.AccessModer)
 	if !ok {
-		return nil, fmt.Errorf("database does not implement AccessModer")
+		return false, fmt.Errorf("database does not implement AccessModer")
 	}
 
-	if am.AccessMode() == sql.ReadOnly {
-		t.mu.RLock()
-		return t.mu.RUnlock, nil
-	}
-
-	t.mu.Lock()
-	return t.mu.Unlock, nil
+	return am.AccessMode() == sql.ReadOnly, nil
 }
 
+// readSnapshot returns a read-only snapshot of the interpreter (see
+// readOnlyCopy). The read lock is held only while the snapshot is made, so a
+// read-only call runs without holding the interpreter lock, and write calls,
+// such as those that execute blocks, do not wait for it to finish.
+func (t *ThreadSafeInterpreter) readSnapshot() *baseInterpreter {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	return t.i.readOnlyCopy(&t.mu)
+}
+
+// Call calls an action. A call on a read-only database runs on a snapshot of
+// the interpreter without holding the interpreter lock. Any other call holds
+// the write lock for its whole run.
 func (t *ThreadSafeInterpreter) Call(ctx *common.EngineContext, db sql.DB, namespace string, action string, args []any, resultFn func(*common.Row) error) (*common.CallResult, error) {
-	unlock, err := t.lock(db)
+	ro, err := isReadOnly(db)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+
+	if ro {
+		res, err := t.readSnapshot().call(ctx, db, namespace, action, args, resultFn, nil)
+		if err == nil && (res == nil || res.Error == nil) {
+			t.syncAfterRead()
+		}
+		return res, err
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
 
 	return t.i.call(ctx, db, namespace, action, args, resultFn, nil)
+}
+
+// syncAfterRead re-syncs the namespace register from the live interpreter
+// after a successful read-only call, as a successful call on the live
+// interpreter does. The register decides which schemas enter the commit hash,
+// and a read-only call that runs on the block goroutine must keep syncing it
+// at the same point as before. No write call runs concurrently with the block
+// goroutine, so there TryRLock always succeeds. Elsewhere TryRLock skips the
+// sync while a write call holds or waits for the lock, so a read-only call
+// never waits here, and a skipped sync is the same as that call not having
+// run.
+func (t *ThreadSafeInterpreter) syncAfterRead() {
+	if !t.mu.TryRLock() {
+		return
+	}
+	defer t.mu.RUnlock()
+
+	t.i.syncNamespaceManager()
 }
 
 func (t *ThreadSafeInterpreter) CallWithoutEngineCtx(ctx context.Context, db sql.DB, namespace string, action string, args []any, resultFn func(*common.Row) error) (*common.CallResult, error) {
 	return t.Call(newInvalidEngineCtx(ctx), db, namespace, action, args, resultFn)
 }
 
+// Execute executes a statement. Like Call, a statement on a read-only database
+// runs on a snapshot of the interpreter without holding the interpreter lock.
 func (t *ThreadSafeInterpreter) Execute(ctx *common.EngineContext, db sql.DB, statement string, params map[string]any, fn func(*common.Row) error) error {
-	unlock, err := t.lock(db)
+	ro, err := isReadOnly(db)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+
+	if ro {
+		err := t.readSnapshot().execute(ctx, db, statement, params, fn, nil)
+		if err == nil {
+			t.syncAfterRead()
+		}
+		return err
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
 
 	return t.i.execute(ctx, db, statement, params, fn, nil)
 }
@@ -167,6 +215,18 @@ type namespace struct {
 
 // copy creates a deep copy of the namespace.
 func (n *namespace) copy() *namespace {
+	n2 := n.copyWithoutExtCache()
+
+	if n.extCache != nil {
+		n2.extCache = n.extCache.Copy()
+	}
+
+	return n2
+}
+
+// copyWithoutExtCache creates a deep copy of the namespace, leaving out the
+// extension cache, which is left nil.
+func (n *namespace) copyWithoutExtCache() *namespace {
 	n2 := &namespace{
 		availableFunctions: maps.Clone(n.availableFunctions),
 		tables:             make(map[string]*engine.Table), // we need to copy the tables as well, so shallow copy is not enough
@@ -174,10 +234,6 @@ func (n *namespace) copy() *namespace {
 		onUndeploy:         n.onUndeploy,
 		namespaceType:      n.namespaceType,
 		methods:            make(map[string]precompileExecutable), // we need to copy the methods as well, so shallow copy is not enough
-	}
-
-	if n.extCache != nil {
-		n2.extCache = n.extCache.Copy()
 	}
 
 	for tblName, tbl := range n.tables {
@@ -451,6 +507,21 @@ type baseInterpreter struct {
 	// loggedNoNestedCallChecksHeight is set once the interpreter has logged
 	// that a call ran on a chain with no height for nested-call checks.
 	loggedNoNestedCallChecksHeight atomic.Bool
+
+	// The fields below are set only on a read-only snapshot (see readOnlyCopy).
+
+	// readOnly is true on a read-only snapshot.
+	readOnly bool
+	// liveMu is the lock of the live interpreter the snapshot was made from.
+	// The snapshot takes it only to use the shared statement cache (see
+	// useStatementCache).
+	liveMu *sync.RWMutex
+	// cacheGen is the statement cache generation when the snapshot was made.
+	cacheGen uint64
+	// liveLoggedNoNestedCallChecksHeight is the live interpreter's
+	// loggedNoNestedCallChecksHeight, which a snapshot sets in place of its
+	// own, so the node logs the warning once and not once per snapshot.
+	liveLoggedNoNestedCallChecksHeight *atomic.Bool
 }
 
 // copy deep copies the state of the interpreter.
@@ -470,6 +541,79 @@ func (i *baseInterpreter) copy() *baseInterpreter {
 		validators: i.validators,
 		accounts:   i.accounts,
 	}
+}
+
+// readOnlyCopy makes a read-only snapshot of the interpreter for one
+// read-only top-level call. The caller must hold liveMu, the live
+// interpreter's lock, for reading while the snapshot is made, and need not
+// hold it after.
+//
+// The snapshot deep copies the namespaces and the access controller, as copy
+// does, but leaves out the extension caches. It never syncs the namespace
+// register and never applies anything back to the live interpreter, so a
+// read-only call never writes the live interpreter or the extension caches.
+// The namespace register decides which schemas enter the commit hash, and a
+// stale snapshot must never sync it: after a successful read-only call,
+// ThreadSafeInterpreter syncs it from the live interpreter instead (see
+// syncAfterRead).
+// Every execution context made on the snapshot must be read-only (see
+// newExecCtx), and the snapshot runs no top-level statement other than SQL
+// statements and SET CURRENT NAMESPACE (see execute).
+func (i *baseInterpreter) readOnlyCopy(liveMu *sync.RWMutex) *baseInterpreter {
+	namespaces := make(map[string]*namespace, len(i.namespaces))
+	for k, v := range i.namespaces {
+		namespaces[k] = v.copyWithoutExtCache()
+	}
+
+	snap := &baseInterpreter{
+		namespaces:       namespaces,
+		accessController: i.accessController.copy(),
+		// service, validators, and accounts should have no need to be copied
+		service:                            i.service,
+		validators:                         i.validators,
+		accounts:                           i.accounts,
+		namespaceRegister:                  nilNamespaceRegister{},
+		readOnly:                           true,
+		liveMu:                             liveMu,
+		cacheGen:                           statementCache.generation(),
+		liveLoggedNoNestedCallChecksHeight: &i.loggedNoNestedCallChecksHeight,
+	}
+
+	return snap
+}
+
+// useStatementCache calls fn, which reads or writes the shared statement
+// cache, if this interpreter may use the cache now, and reports whether it
+// called fn. The live interpreter always may: its calls hold the interpreter
+// lock. A read-only snapshot holds no lock while it runs, so it may use the
+// cache only while it holds the live interpreter's read lock and the cache has
+// not been cleared since the snapshot was made, which means its schema is
+// still the one the cached statements were planned against.
+//
+// The snapshot takes the read lock with TryRLock, not RLock. TryRLock fails
+// while a write call holds the lock or waits for it, so the snapshot touches
+// the cache only at the moments when a read-only call could touch it before
+// read-only calls ran without the lock: when no write call is running. It
+// therefore never changes the cache in the middle of a block's call, and it
+// never makes a write call wait longer than one cache lookup or one statement
+// plan. RLock would instead make the snapshot wait for the block.
+func (i *baseInterpreter) useStatementCache(fn func()) bool {
+	if !i.readOnly {
+		fn()
+		return true
+	}
+
+	if !i.liveMu.TryRLock() {
+		return false
+	}
+	defer i.liveMu.RUnlock()
+
+	if statementCache.generation() != i.cacheGen {
+		return false
+	}
+
+	fn()
+	return true
 }
 
 // apply applies a previously copied state to the interpreter.
@@ -522,7 +666,12 @@ func parseAdhoc(statement string) ([]parse.TopLevelStatement, error) {
 // from is the interpreter handed to the extension that made this call,
 // or nil for a top-level call.
 func (i *baseInterpreter) execute(ctx *common.EngineContext, db sql.DB, statement string, params map[string]any, fn func(*common.Row) error, from *recursiveInterpreter) (err error) {
-	copied := i.copy()
+	// a read-only snapshot changes no state that must be rolled back or
+	// synced (see readOnlyCopy)
+	var copied *baseInterpreter
+	if !i.readOnly {
+		copied = i.copy()
+	}
 	defer func() {
 		noErrOrPanic := true
 		if err != nil {
@@ -532,6 +681,9 @@ func (i *baseInterpreter) execute(ctx *common.EngineContext, db sql.DB, statemen
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic: %v", r)
 			noErrOrPanic = false
+		}
+		if i.readOnly {
+			return
 		}
 
 		if noErrOrPanic {
@@ -559,6 +711,20 @@ func (i *baseInterpreter) execute(ctx *common.EngineContext, db sql.DB, statemen
 
 	if len(ast) == 0 {
 		return fmt.Errorf("no valid statements provided: %s", statement)
+	}
+
+	// A read-only snapshot runs only SQL statements, of which only SELECT
+	// is allowed on a read-only context, and SET CURRENT NAMESPACE. Every
+	// other statement changes the schema or the interpreter's state, which a
+	// snapshot must not do.
+	if i.readOnly {
+		for _, stmt := range ast {
+			switch stmt.(type) {
+			case *parse.SQLStatement, *parse.SetCurrentNamespaceStatement:
+			default:
+				return fmt.Errorf("%w: only SQL statements and SET CURRENT NAMESPACE can run on a read-only connection", engine.ErrCannotMutateState)
+			}
+		}
 	}
 
 	execCtx, err := i.newExecCtx(ctx, db, engine.DefaultNamespace, from)
@@ -631,7 +797,12 @@ func isValidVarName(s string) error {
 // from is the interpreter handed to the extension that made this call,
 // or nil for a top-level call.
 func (i *baseInterpreter) call(ctx *common.EngineContext, db sql.DB, namespace, action string, args []any, resultFn func(*common.Row) error, from *recursiveInterpreter) (callRes *common.CallResult, err error) {
-	copied := i.copy()
+	// a read-only snapshot changes no state that must be rolled back or
+	// synced (see readOnlyCopy)
+	var copied *baseInterpreter
+	if !i.readOnly {
+		copied = i.copy()
+	}
 	defer func() {
 		// if there is either an error or a panic, then we need
 		// to rollback the interpreter to its previous state.
@@ -648,6 +819,9 @@ func (i *baseInterpreter) call(ctx *common.EngineContext, db sql.DB, namespace, 
 		}
 		if callRes != nil && callRes.Error != nil {
 			noErrOrPanic = false
+		}
+		if i.readOnly {
+			return
 		}
 
 		if noErrOrPanic {
@@ -780,6 +954,12 @@ func (i *baseInterpreter) newExecCtx(txCtx *common.EngineContext, db sql.DB, nam
 		return nil, fmt.Errorf("database does not implement AccessModer")
 	}
 
+	// a read-only snapshot runs only read-only contexts, including the
+	// nested calls that precompile methods make through their engine
+	if i.readOnly && am.AccessMode() != sql.ReadOnly {
+		return nil, fmt.Errorf("%w: a read-only call cannot use a writable connection", engine.ErrCannotMutateState)
+	}
+
 	logs := make([]string, 0)
 
 	e := &executionContext{
@@ -846,7 +1026,11 @@ func (i *baseInterpreter) logNoNestedCallChecksHeight(chainID string) {
 	if chainID == "" || i.service == nil || i.service.Logger == nil {
 		return
 	}
-	if i.loggedNoNestedCallChecksHeight.Swap(true) {
+	logged := &i.loggedNoNestedCallChecksHeight
+	if i.liveLoggedNoNestedCallChecksHeight != nil {
+		logged = i.liveLoggedNoNestedCallChecksHeight
+	}
+	if logged.Swap(true) {
 		return
 	}
 	i.service.Logger.Warn("no height is set for nested-call checks on this chain, so the calls that precompile methods make through their engine are not checked",
