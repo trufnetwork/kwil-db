@@ -2,6 +2,7 @@ package types
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,6 +94,18 @@ func TestTransactionSerialization(t *testing.T) {
 			desc:        longDesc,
 			expectError: true,
 		},
+		{
+			name:        "concat_line",
+			serType:     SignedMsgConcatLine,
+			desc:        defDesc,
+			expectError: false,
+		},
+		{
+			name:        "long description concat_line",
+			serType:     SignedMsgConcatLine,
+			desc:        longDesc,
+			expectError: true,
+		},
 	}
 
 	for _, tt := range testcase {
@@ -156,6 +169,20 @@ func TestTransactionSign(t *testing.T) {
 			expectError:   false,
 		},
 		{
+			name:          "valid ed25519 signer concat_line",
+			serType:       SignedMsgConcatLine,
+			signer:        ed25519Signer(t),
+			authenticator: auth.Ed25519Authenticator{},
+			expectError:   false,
+		},
+		{
+			name:          "valid eth personal signer concat_line",
+			serType:       SignedMsgConcatLine,
+			signer:        secp256k1Signer(t),
+			authenticator: auth.EthSecp256k1Authenticator{},
+			expectError:   false,
+		},
+		{
 			name:          "invalid serialization type",
 			serType:       "invalid",
 			signer:        secp256k1Signer(t),
@@ -194,6 +221,124 @@ func TestTransactionSign(t *testing.T) {
 			require.NoError(t, err, "signature verification failed")
 		})
 	}
+}
+
+// goldenTxBody is the transaction body of the signed message golden vector
+// that the SDKs pin as well.
+func goldenTxBody() *TransactionBody {
+	return &TransactionBody{
+		Description: "TN SDK - Executing method on stream: eth_usdc_bridge_tokens",
+		Payload:     []byte("tn-golden-payload"),
+		PayloadType: PayloadTypeExecute,
+		Fee:         big.NewInt(0),
+		Nonce:       12,
+		ChainID:     "tn-v2.1",
+	}
+}
+
+func TestSerializeMsgGoldenVector(t *testing.T) {
+	t.Parallel()
+
+	// sha256("tn-golden-payload"), first 20 bytes.
+	const digest = "9edeb643bf00126a3774bb03e45fcbfdfd1955f4"
+
+	t.Run("concat_line", func(t *testing.T) {
+		msg, err := goldenTxBody().SerializeMsg(SignedMsgConcatLine)
+		require.NoError(t, err)
+		require.Equal(t, "TN SDK - Executing method on stream: eth_usdc_bridge_tokens | PayloadType: execute | PayloadDigest: 9edeb643bf00126a3774bb03e45fcbfdfd1955f4 | Fee: 0 | Nonce: 12 | Kwil Chain ID: tn-v2.1", string(msg))
+		for i, c := range msg {
+			require.Truef(t, c >= 0x20 && c <= 0x7e, "byte %d is 0x%02x", i, c)
+		}
+	})
+
+	t.Run("concat unchanged", func(t *testing.T) {
+		msg, err := goldenTxBody().SerializeMsg(SignedMsgConcat)
+		require.NoError(t, err)
+		require.Equal(t, "TN SDK - Executing method on stream: eth_usdc_bridge_tokens\n"+
+			"\n"+
+			"PayloadType: execute\n"+
+			"PayloadDigest: "+digest+"\n"+
+			"Fee: 0\n"+
+			"Nonce: 12\n"+
+			"\n"+
+			"Kwil Chain ID: tn-v2.1\n", string(msg))
+	})
+
+	t.Run("direct unchanged", func(t *testing.T) {
+		msg, err := goldenTxBody().SerializeMsg(SignedMsgDirect)
+		require.NoError(t, err)
+		require.Equal(t, "2ee7c16424e65b53b794bc9dd5002480682c989d4bc77a6bfadcac9589c1f563",
+			hex.EncodeToString(msg))
+	})
+
+	t.Run("concat_line survives encoding", func(t *testing.T) {
+		tx := &Transaction{Body: goldenTxBody(), Serialization: SignedMsgConcatLine}
+		require.NoError(t, tx.Sign(secp256k1Signer(t)))
+
+		var fromBinary Transaction
+		require.NoError(t, fromBinary.UnmarshalBinary(tx.Bytes()))
+		require.Equal(t, SignedMsgConcatLine, fromBinary.Serialization)
+
+		jsonBts, err := json.Marshal(tx)
+		require.NoError(t, err)
+		var fromJSON Transaction
+		require.NoError(t, json.Unmarshal(jsonBts, &fromJSON))
+		require.Equal(t, SignedMsgConcatLine, fromJSON.Serialization)
+
+		want, err := tx.SerializeMsg()
+		require.NoError(t, err)
+		for _, got := range []*Transaction{&fromBinary, &fromJSON} {
+			msg, err := got.SerializeMsg()
+			require.NoError(t, err)
+			require.Equal(t, want, msg)
+			require.NoError(t, auth.EthSecp256k1Authenticator{}.Verify(got.Sender, msg, got.Signature.Data))
+		}
+	})
+}
+
+func TestSerializeMsgConcatLineRefusesNonPrintable(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		desc string
+	}{
+		{"newline", "line one\nline two"},
+		{"carriage return", "line one\rline two"},
+		{"tab", "a\tb"},
+		{"null byte", "a\x00b"},
+		{"DEL", "a\x7fb"},
+		{"non-ASCII rune", "caf\u00e9"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := goldenTxBody()
+			body.Description = tt.desc
+
+			msg, err := body.SerializeMsg(SignedMsgConcatLine)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "not printable ASCII")
+			require.Nil(t, msg)
+
+			// The multi-line format still takes the same description.
+			_, err = body.SerializeMsg(SignedMsgConcat)
+			require.NoError(t, err)
+		})
+	}
+
+	t.Run("non-printable chain ID", func(t *testing.T) {
+		body := goldenTxBody()
+		body.ChainID = "tn\nv2"
+		_, err := body.SerializeMsg(SignedMsgConcatLine)
+		require.ErrorContains(t, err, "not printable ASCII")
+	})
+
+	t.Run("length limit applies first", func(t *testing.T) {
+		body := goldenTxBody()
+		body.Description = strings.Repeat("\n", MsgDescriptionMaxLength+1)
+		_, err := body.SerializeMsg(SignedMsgConcatLine)
+		require.EqualError(t, err, "description is too long")
+	})
 }
 
 func TestTransactionBodyMarshalUnmarshal(t *testing.T) {
