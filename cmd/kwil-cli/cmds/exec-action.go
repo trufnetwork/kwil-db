@@ -31,7 +31,10 @@ This command requires a private key, and it will author a transaction from the p
 Actions can be given any mix of positional and named parameters in order to execute an action one. If you wish
 to batch execute an action, you can provide a CSV file, and map the CSV column names to either the action parameter
 name or the action parameter position. If any named parameters are specified while using a CSV file, then all batch
-action calls will set the named parameter to the same value.`
+action calls will set the named parameter to the same value.
+
+All rows of a CSV file go into one transaction. A node accepts one row per transaction, or up to 100 rows for the
+action 'insert_records' in the 'main' namespace.`
 
 	execActionExample = `# Execute the action 'register' with no parameters
 kwil-cli exec-action register

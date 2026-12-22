@@ -363,18 +363,11 @@ CREATE ACTION i_am_action($param_one INT, $param_two INT) public {
 ```
 
 We called the `"tag"` action with arguments `[][]any{{"jon was here", 12}}`. This is
-a `[][]any` to support batched action execution. In this example, we execute the
+a `[][]any` with one inner slice per execution of the action. In this example, we execute the
 action once, using `"jon was here"` as the `$msg` argument and `12` as the `$val` argument.
 
-For example, a batch of two executions of an action that requires three inputs,
-such as `action multi_tag($msg1, $msg2, $msg3) public`, might look like:
-
-```go
-args := [][]any{
-	{"first1", "first2", "first3"},    // first execution
-	{"second1", "second2", "second3"}, // second execution
-}
-```
+A node accepts one execution per transaction, so send one transaction for each. The exception
+is `insert_records` in the `main` namespace, which a transaction may execute up to 100 times.
 
 NOTE: To execute an action with no input arguments, provide `nil`.
 
