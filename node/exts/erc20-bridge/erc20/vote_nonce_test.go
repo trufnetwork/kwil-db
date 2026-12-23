@@ -18,9 +18,9 @@ import (
 	orderedsync "github.com/trufnetwork/kwil-db/node/exts/ordered-sync"
 )
 
-// TestEpochVotesHaveNonceZero checks that a vote needs nonce 0, and that the
-// epoch listings return the votes with that nonce.
-func TestEpochVotesHaveNonceZero(t *testing.T) {
+// TestEpochListingsReturnNonceZeroVotes checks that the epoch listings return
+// the votes with nonce 0, and that such a vote confirms the epoch.
+func TestEpochListingsReturnNonceZeroVotes(t *testing.T) {
 	ctx := context.Background()
 	db, err := newTestDB()
 	require.NoError(t, err)
@@ -54,9 +54,6 @@ func TestEpochVotesHaveNonceZero(t *testing.T) {
 		ectx := &common.EngineContext{TxContext: &common.TxContext{Ctx: ctx, Caller: caller, BlockContext: &common.BlockContext{Height: 30}}}
 		return maaMetaMethod(t, method).Handler(ectx, app, append([]any{id}, args...), resultFn)
 	}
-	vote := func(caller string, nonce int64, sig []byte) error {
-		return call(caller, "vote_epoch", maaNoResult, epoch.ID, nonce, sig)
-	}
 
 	const caller = "0x0000000000000000000000000000000000000002"
 	for _, nonce := range []int64{0, 7} {
@@ -84,8 +81,7 @@ func TestEpochVotesHaveNonceZero(t *testing.T) {
 	sig, err := signMessage(hash, key)
 	require.NoError(t, err)
 	voter := crypto.PubkeyToAddress(key.PublicKey).Hex()
-	require.ErrorContains(t, vote(voter, 7, sig), "nonce must be 0")
-	require.NoError(t, vote(voter, 0, sig))
+	require.NoError(t, call(voter, "vote_epoch", maaNoResult, epoch.ID, int64(0), sig))
 	open, err := canVoteEpoch(ctx, app, epoch.ID)
 	require.NoError(t, err)
 	require.False(t, open, "the epoch must be confirmed")

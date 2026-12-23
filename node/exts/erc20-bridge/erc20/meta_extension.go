@@ -1356,12 +1356,6 @@ func init() {
 								return fmt.Errorf("signature is not 65 bytes")
 							}
 
-							// Only votes with nonce 0 confirm an epoch and go into its
-							// withdrawal proofs. The mempool refuses the others as well.
-							if nonce != 0 {
-								return fmt.Errorf("vote_epoch: nonce must be 0, got %d", nonce)
-							}
-
 							from, err := ethAddressFromHex(ctx.TxContext.Caller)
 							if err != nil {
 								return err

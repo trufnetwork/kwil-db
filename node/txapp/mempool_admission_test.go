@@ -65,6 +65,8 @@ func TestMempoolCallsAndRawStatements(t *testing.T) {
 		{"epoch vote with another nonce", owner, other, vote("bridge", "vote_epoch", 7), errVoteNonce},
 		{"epoch vote with another nonce, other case", owner, owner, vote("BRIDGE", "Vote_Epoch", 7), errVoteNonce},
 		{"epoch vote through an agent address", owner, other, &types.MAAExec{Namespace: "bridge", Action: "vote_epoch", Arguments: args(int64(7))}, errVoteNonce},
+		{"action of the same name in main", owner, other, vote("main", "vote_epoch", 7), nil},
+		{"action of the same name in the default namespace", owner, other, vote("", "vote_epoch", 7), nil},
 		{"integer argument of another action", owner, other, vote("bridge", "list_epochs", 7), nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
