@@ -3399,17 +3399,22 @@ func Test_NamespaceDropsCache(t *testing.T) {
 // state it had, to match a database transaction that is rolled back.
 func Test_Checkpoint(t *testing.T) {
 	ctx := context.Background()
-	counter := &counterCache{}
-	require.NoError(t, precompiles.RegisterPrecompile("checkpoint_test", precompiles.Precompile{
-		Cache: counter,
-		Methods: []precompiles.Method{{
-			Name:            "increment",
-			AccessModifiers: []precompiles.Modifier{precompiles.PUBLIC},
-			Handler: func(*common.EngineContext, *common.App, []any, func([]any) error) error {
-				counter.n++
-				return nil
-			},
-		}},
+	// each USE gets a counter of its own
+	var counters []*counterCache
+	require.NoError(t, precompiles.RegisterInitializer("checkpoint_test", func(context.Context, *common.Service, sql.DB, string, map[string]any) (precompiles.Precompile, error) {
+		counter := &counterCache{}
+		counters = append(counters, counter)
+		return precompiles.Precompile{
+			Cache: counter,
+			Methods: []precompiles.Method{{
+				Name:            "increment",
+				AccessModifiers: []precompiles.Modifier{precompiles.PUBLIC},
+				Handler: func(*common.EngineContext, *common.App, []any, func([]any) error) error {
+					counter.n++
+					return nil
+				},
+			}},
+		}, nil
 	}))
 
 	db := newTestDB(t, nil, nil)
@@ -3459,17 +3464,20 @@ func Test_Checkpoint(t *testing.T) {
 	require.Equal(t, 1, columns(tx))
 
 	// an extension, also when it is removed or replaced
+	require.Len(t, counters, 1)
 	undo(increment)
-	require.Equal(t, 0, counter.n)
+	require.Equal(t, 0, counters[0].n)
 	for _, stmts := range []string{`UNUSE counter;`, `UNUSE counter; USE checkpoint_test AS counter;`} {
 		undo(func(tx sql.DB) {
 			increment(tx)
 			require.NoError(t, exec(tx, stmts))
 		})
-		require.Equal(t, 0, counter.n, stmts)
+		require.Equal(t, 0, counters[0].n, stmts)
 	}
+	require.Len(t, counters, 2)
 	increment(tx)
-	require.Equal(t, 1, counter.n)
+	require.Equal(t, 1, counters[0].n)
+	require.Equal(t, 0, counters[1].n)
 }
 
 // counterCache is the state of an extension that keeps a counter.
