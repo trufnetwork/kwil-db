@@ -181,13 +181,19 @@ func (d *baseRoute) Execute(ctx *common.TxContext, router *TxApp, db sql.DB, tx 
 		Validators: router.Validators,
 	}
 
+	// restoreEngine returns what the engine keeps in memory to its state before
+	// the transaction, to go with a rollback of tx2.
+	restoreEngine := router.checkpointEngine()
+
 	code, log, err := d.InTx(ctx, app, tx)
 	if err != nil {
+		restoreEngine()
 		return txRes(spend, code, log, err)
 	}
 
 	err = tx2.Commit(ctx.Ctx)
 	if err != nil {
+		restoreEngine()
 		return txRes(spend, types.CodeUnknownError, log, err)
 	}
 

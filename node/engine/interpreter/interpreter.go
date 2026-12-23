@@ -127,6 +127,23 @@ func (t *ThreadSafeInterpreter) ExecuteWithoutEngineCtx(ctx context.Context, db 
 	return t.Execute(newInvalidEngineCtx(ctx), db, statement, params, fn)
 }
 
+// Checkpoint saves the state the engine keeps in memory, including the state of
+// its extensions, and returns a function that restores it. Call restore, at most
+// once, when the database transaction that the engine ran in is rolled back.
+func (t *ThreadSafeInterpreter) Checkpoint() (restore func()) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	saved := t.i.copy()
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+
+		t.i.apply(saved)
+		t.i.syncNamespaceManager()
+	}
+}
+
 // recursiveInterpreter is an interpreter that can call itself.
 // It is used for extensions that need to call back into the interpreter.
 type recursiveInterpreter struct {
@@ -508,6 +525,12 @@ type baseInterpreter struct {
 	// that a call ran on a chain with no height for nested-call checks.
 	loggedNoNestedCallChecksHeight atomic.Bool
 
+	// copiedFrom holds the namespaces that copy copied, for apply.
+	copiedFrom map[string]*namespace
+	// cacheGen is the statement cache generation when a copy or a read-only
+	// snapshot was made.
+	cacheGen uint64
+
 	// The fields below are set only on a read-only snapshot (see readOnlyCopy).
 
 	// readOnly is true on a read-only snapshot.
@@ -516,8 +539,6 @@ type baseInterpreter struct {
 	// The snapshot takes it only to use the shared statement cache (see
 	// useStatementCache).
 	liveMu *sync.RWMutex
-	// cacheGen is the statement cache generation when the snapshot was made.
-	cacheGen uint64
 	// liveLoggedNoNestedCallChecksHeight is the live interpreter's
 	// loggedNoNestedCallChecksHeight, which a snapshot sets in place of its
 	// own, so the node logs the warning once and not once per snapshot.
@@ -535,11 +556,13 @@ func (i *baseInterpreter) copy() *baseInterpreter {
 
 	return &baseInterpreter{
 		namespaces:       namespaces,
+		copiedFrom:       maps.Clone(i.namespaces),
 		accessController: i.accessController.copy(),
 		// service, validators, and accounts should have no need to be copied
 		service:    i.service,
 		validators: i.validators,
 		accounts:   i.accounts,
+		cacheGen:   statementCache.generation(),
 	}
 }
 
@@ -619,20 +642,18 @@ func (i *baseInterpreter) useStatementCache(fn func()) bool {
 // apply applies a previously copied state to the interpreter.
 // It is used to roll back the interpreter to a previous state.
 func (i *baseInterpreter) apply(copied *baseInterpreter) {
-	newNamespaces := make(map[string]*namespace)
+	// The methods of an extension use the cache of the namespace they were made
+	// for, so apply the state to the namespaces that were copied, even if they
+	// have been removed or replaced since.
+	i.namespaces = maps.Clone(copied.copiedFrom)
 	for k, v := range copied.namespaces {
-		// if a namespace already exists, we need to call
-		// the apply function. If it is new, we just add it.
-		toSet, ok := i.namespaces[k]
-		if ok {
-			toSet.apply(v)
-		} else {
-			toSet = v
-		}
-
-		newNamespaces[k] = toSet
+		i.namespaces[k].apply(v)
 	}
-	i.namespaces = newNamespaces
+
+	// if the schema has changed since the copy, the cached plans may not match
+	if statementCache.generation() != copied.cacheGen {
+		statementCache.clear()
+	}
 
 	i.accessController = copied.accessController
 	i.service = copied.service

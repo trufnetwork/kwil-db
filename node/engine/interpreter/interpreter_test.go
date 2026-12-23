@@ -3395,6 +3395,98 @@ func Test_NamespaceDropsCache(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Test_Checkpoint tests that restoring a checkpoint returns the engine to the
+// state it had, to match a database transaction that is rolled back.
+func Test_Checkpoint(t *testing.T) {
+	ctx := context.Background()
+	// each USE gets a counter of its own
+	var counters []*counterCache
+	require.NoError(t, precompiles.RegisterInitializer("checkpoint_test", func(context.Context, *common.Service, sql.DB, string, map[string]any) (precompiles.Precompile, error) {
+		counter := &counterCache{}
+		counters = append(counters, counter)
+		return precompiles.Precompile{
+			Cache: counter,
+			Methods: []precompiles.Method{{
+				Name:            "increment",
+				AccessModifiers: []precompiles.Modifier{precompiles.PUBLIC},
+				Handler: func(*common.EngineContext, *common.App, []any, func([]any) error) error {
+					counter.n++
+					return nil
+				},
+			}},
+		}, nil
+	}))
+
+	db := newTestDB(t, nil, nil)
+	tx, err := db.BeginTx(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx) // always rollback
+
+	interp := newTestInterp(t, tx, []string{
+		`CREATE TABLE items (id INT PRIMARY KEY);`,
+		`INSERT INTO items (id) VALUES (1);`,
+		`USE checkpoint_test AS counter;`,
+	}, false)
+	exec := func(tx sql.DB, stmt string) error {
+		return interp.ExecuteWithoutEngineCtx(ctx, tx, stmt, nil, nil)
+	}
+	increment := func(tx sql.DB) {
+		_, err := interp.CallWithoutEngineCtx(ctx, tx, "counter", "increment", nil, nil)
+		require.NoError(t, err)
+	}
+	columns := func(tx sql.DB) (n int) {
+		require.NoError(t, interp.ExecuteWithoutEngineCtx(ctx, tx, `SELECT * FROM items;`, nil, func(r *common.Row) error {
+			n = len(r.Values)
+			return nil
+		}))
+		return n
+	}
+	// undo runs fn in a transaction, rolls it back and restores the engine
+	undo := func(fn func(tx sql.DB)) {
+		tx2, err := tx.BeginTx(ctx)
+		require.NoError(t, err)
+		restore := interp.Checkpoint()
+		fn(tx2)
+		require.NoError(t, tx2.Rollback(ctx))
+		restore()
+	}
+
+	// a namespace
+	undo(func(tx sql.DB) { require.NoError(t, exec(tx, `CREATE NAMESPACE test_ns;`)) })
+	require.NoError(t, exec(tx, `CREATE NAMESPACE test_ns;`))
+	require.ErrorIs(t, exec(tx, `CREATE NAMESPACE test_ns;`), engine.ErrNamespaceExists)
+
+	// a table, and the plans of the queries that read it
+	undo(func(tx sql.DB) {
+		require.NoError(t, exec(tx, `ALTER TABLE items ADD COLUMN name TEXT;`))
+		require.Equal(t, 2, columns(tx))
+	})
+	require.Equal(t, 1, columns(tx))
+
+	// an extension, also when it is removed or replaced
+	require.Len(t, counters, 1)
+	undo(increment)
+	require.Equal(t, 0, counters[0].n)
+	for _, stmts := range []string{`UNUSE counter;`, `UNUSE counter; USE checkpoint_test AS counter;`} {
+		undo(func(tx sql.DB) {
+			increment(tx)
+			require.NoError(t, exec(tx, stmts))
+		})
+		require.Equal(t, 0, counters[0].n, stmts)
+	}
+	require.Len(t, counters, 2)
+	increment(tx)
+	require.Equal(t, 1, counters[0].n)
+	require.Equal(t, 0, counters[1].n)
+}
+
+// counterCache is the state of an extension that keeps a counter.
+type counterCache struct{ n int }
+
+func (c *counterCache) Copy() precompiles.Cache { return &counterCache{c.n} }
+
+func (c *counterCache) Apply(v precompiles.Cache) { c.n = v.(*counterCache).n }
+
 // There is a bug where an in-line select (a select used within an action that is not a standalone statement,
 // but rather part of a larger statement) does not work if the SELECT privileges are revoked. This is unexpected,
 // since privileges should not apply within actions.

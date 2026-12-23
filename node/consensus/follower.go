@@ -445,11 +445,9 @@ func (ce *ConsensusEngine) processAndCommit(ctx context.Context, blk *ktypes.Blo
 		}
 
 		haltR := fmt.Sprintf("processAndCommit: AppHash mismatch, halting the node. expected: %s, received: %s", ce.state.blockRes.appHash, ci.AppHash)
-		// The rollback after a failed execution undoes what the block wrote to
-		// the database and what the block processor kept, but not what the
-		// interpreter or an extension kept in memory, such as a table the block
-		// created. So a block applied again can run to another app hash. A
-		// restart rebuilds that state from the database and replays the block.
+		// A block applied again after a failed execution must run to the same app
+		// hash. If it does not, stop the node: a restart rebuilds the state from
+		// the database and replays the block.
 		if blk.Header.Height == ce.state.rolledBack {
 			haltR = fmt.Sprintf("processAndCommit: block %d, applied again after it failed to execute, ran to app hash %s, not %s. Stopping the node: a restart replays the block.",
 				blk.Header.Height, ce.state.blockRes.appHash, ci.AppHash)

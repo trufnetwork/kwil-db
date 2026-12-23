@@ -396,6 +396,7 @@ func (a *Accounts) Rollback() {
 
 	a.updates = make(map[string]*types.Account)
 	a.spends = nil
+	a.records.Clear()
 }
 
 func acctMapKey(account *types.AccountID) string {

@@ -50,6 +50,20 @@ type TxApp struct {
 	// approvedJoins track the join requests approved by this node,
 	// reset after every commit
 	approvedJoins []*types.AccountID
+
+	// restoreBlock returns the engine to its state before the current block. It
+	// is nil when no block has begun since the last commit or rollback.
+	restoreBlock func()
+}
+
+// checkpointEngine saves what the engine keeps in memory and returns a function
+// that restores it, for use when the database transaction that the engine is
+// called with is rolled back.
+func (r *TxApp) checkpointEngine() (restore func()) {
+	if e, ok := r.Engine.(interface{ Checkpoint() (restore func()) }); ok {
+		return e.Checkpoint()
+	}
+	return func() {}
 }
 
 // NewTxApp creates a new router.
@@ -159,6 +173,9 @@ func (r *TxApp) GenesisInit(ctx context.Context, db sql.DB, genCfg *config.Genes
 func (r *TxApp) Begin(ctx context.Context, height int64) error {
 	// Before executing transaction in this block, add/remove/update functionality.
 	// TODO: active forks, not for the beta
+	if r.restoreBlock == nil {
+		r.restoreBlock = r.checkpointEngine()
+	}
 	return nil
 }
 
@@ -237,6 +254,7 @@ func (r *TxApp) Commit() error {
 
 	r.mempool.reset()
 	r.approvedJoins = nil
+	r.restoreBlock = nil
 	return nil
 }
 
@@ -246,6 +264,11 @@ func (r *TxApp) Rollback() {
 
 	r.mempool.reset() // will issue recheck before next block
 	r.approvedJoins = nil
+
+	if r.restoreBlock != nil {
+		r.restoreBlock()
+		r.restoreBlock = nil
+	}
 }
 
 // processVotes confirms resolutions that have been approved by the network,
@@ -307,6 +330,7 @@ func (r *TxApp) processVotes(ctx context.Context, db sql.DB, block *common.Block
 			return nil, fmt.Errorf("error starting resolution transaction: %w", err)
 		}
 
+		restoreEngine := r.checkpointEngine()
 		err = resolveFunc.ResolveFunc(ctx, &common.App{
 			Service:    r.service.NamedLogger("RESOLVE[" + resolveFunc.Resolution.Type + "]"),
 			DB:         tx,
@@ -321,6 +345,7 @@ func (r *TxApp) processVotes(ctx context.Context, db sql.DB, block *common.Block
 				r.service.Logger.Warn("error rolling back nested resolution transaction", "error", err2)
 				return nil, fmt.Errorf("error rolling back transaction: %w", err2)
 			}
+			restoreEngine()
 
 			// If a resolveFunc fails, we should still continue on, since it
 			// simply means some business logic failed in a deployed schema.
