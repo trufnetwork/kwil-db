@@ -67,13 +67,18 @@ var errArgsNotDecodable = errors.New("transaction arguments do not decode")
 var (
 	errTooManyCalls   = errors.New("too many calls in one transaction")
 	errRawNotForOwner = errors.New("only the database owner can send raw statements")
+	errVoteNonce      = errors.New("an epoch vote must have nonce 0")
 )
+
+// isMain reports whether a transaction's namespace is the main one, which is also the default.
+func isMain(namespace string) bool {
+	return namespace == "" || strings.EqualFold(namespace, "main")
+}
 
 // maxCalls is how many times one execute transaction may call its action. sdk-js sends one
 // insert_records call per record, so that action gets more room.
 func maxCalls(namespace, action string) int {
-	ns := strings.ToLower(namespace)
-	if (ns == "" || ns == "main") && strings.ToLower(action) == "insert_records" {
+	if isMain(namespace) && strings.ToLower(action) == "insert_records" {
 		return 100
 	}
 	return 1
@@ -116,8 +121,10 @@ func checkArgsDecode(tx *types.Transaction) (err error) {
 		}
 		for _, arg := range action.Arguments {
 			for _, val := range arg {
-				if _, err := val.Decode(); err != nil {
+				if v, err := val.Decode(); err != nil {
 					return err
+				} else if isOtherNonceVote(action.Namespace, action.Action, v) {
+					return errVoteNonce
 				}
 			}
 		}
@@ -127,12 +134,22 @@ func checkArgsDecode(tx *types.Transaction) (err error) {
 			return nil // the route fails it with an encoding error, without decoding
 		}
 		for _, val := range payload.Arguments {
-			if _, err := val.Decode(); err != nil {
+			if v, err := val.Decode(); err != nil {
 				return err
+			} else if isOtherNonceVote(payload.Namespace, payload.Action, v) {
+				return errVoteNonce
 			}
 		}
 	}
 	return nil
+}
+
+// isOtherNonceVote reports whether arg is the nonce of a bridge epoch vote, its only integer
+// argument, and is not 0. Only votes with nonce 0 confirm an epoch. A bridge has a namespace of
+// its own, never main. Like maxCalls, this is a mempool rule and does not change consensus.
+func isOtherNonceVote(namespace, action string, arg any) bool {
+	nonce, ok := arg.(*int64)
+	return ok && *nonce != 0 && !isMain(namespace) && strings.EqualFold(action, "vote_epoch")
 }
 
 // applyTransaction validates account specific info and applies valid transactions to the mempool state.
@@ -178,7 +195,7 @@ func (m *mempool) applyTransaction(ctx *common.TxContext, tx *types.Transaction,
 
 	// Arguments that do not decode would fail the transaction in the block.
 	// Refusing them here keeps them out of blocks altogether.
-	if err := checkArgsDecode(tx); errors.Is(err, errTooManyCalls) {
+	if err := checkArgsDecode(tx); errors.Is(err, errTooManyCalls) || errors.Is(err, errVoteNonce) {
 		return err
 	} else if err != nil {
 		return fmt.Errorf("%w: %v", errArgsNotDecodable, err)

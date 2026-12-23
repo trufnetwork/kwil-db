@@ -184,7 +184,7 @@ func TestWithdrawalProof_E2E_FullFlow(t *testing.T) {
 		`, map[string]any{
 			"epoch_id":  epochID,
 			"voter":     validatorAddrs[i].Bytes(),
-			"nonce":     int64(i),
+			"nonce":     int64(0),
 			"signature": signature,
 		}, nil)
 		require.NoError(t, err, "failed to store validator %d signature", i)
