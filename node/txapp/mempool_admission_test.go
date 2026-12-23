@@ -32,6 +32,17 @@ func TestMempoolCallsAndRawStatements(t *testing.T) {
 		return &types.ActionExecution{Namespace: namespace, Action: action, Arguments: make([][]*types.EncodedValue, calls)}
 	}
 	raw := &types.RawStatement{Statement: "SELECT 1;"}
+	args := func(vals ...any) (enc []*types.EncodedValue) {
+		for _, v := range vals {
+			e, err := types.EncodeValue(v)
+			require.NoError(t, err)
+			enc = append(enc, e)
+		}
+		return enc
+	}
+	vote := func(namespace, action string, nonce int64) types.Payload {
+		return &types.ActionExecution{Namespace: namespace, Action: action, Arguments: [][]*types.EncodedValue{args(types.NewUUIDV5([]byte("epoch")), nonce, make([]byte, 65))}}
+	}
 	for _, c := range []struct {
 		name, owner, caller string
 		payload             types.Payload
@@ -50,6 +61,11 @@ func TestMempoolCallsAndRawStatements(t *testing.T) {
 		{"raw statement without an owner", "", other, raw, errRawNotForOwner},
 		{"raw statement from the owner", owner, owner, raw, nil},
 		{"raw statement from the owner, other case", owner, "0xabc0000000000000000000000000000000000001", raw, nil},
+		{"epoch vote", owner, other, vote("bridge", "vote_epoch", 0), nil},
+		{"epoch vote with another nonce", owner, other, vote("bridge", "vote_epoch", 7), errVoteNonce},
+		{"epoch vote with another nonce, other case", owner, owner, vote("BRIDGE", "Vote_Epoch", 7), errVoteNonce},
+		{"epoch vote through an agent address", owner, other, &types.MAAExec{Namespace: "bridge", Action: "vote_epoch", Arguments: args(int64(7))}, errVoteNonce},
+		{"integer argument of another action", owner, other, vote("bridge", "list_epochs", 7), nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			b, err := c.payload.MarshalBinary()
@@ -57,8 +73,8 @@ func TestMempoolCallsAndRawStatements(t *testing.T) {
 			tx := newTx(t, 1, "A")
 			tx.Body.PayloadType, tx.Body.Payload = c.payload.Type(), b
 			m := &mempool{accounts: map[string]*types.Account{}, accountMgr: &mockAccount{}, log: log.DiscardLogger, nodeIdent: auth.GetNodeSigner(privkey)}
-			err = m.applyTransaction(&common.TxContext{Ctx: context.Background(), Caller: c.caller, BlockContext: &common.BlockContext{
-				ChainContext: &common.ChainContext{NetworkParameters: &types.NetworkParameters{Leader: types.PublicKey{PublicKey: pubkey}, DisabledGasCosts: true}},
+			err = m.applyTransaction(&common.TxContext{Ctx: context.Background(), Caller: c.caller, BlockContext: &common.BlockContext{Height: 1,
+				ChainContext: &common.ChainContext{NetworkParameters: &types.NetworkParameters{Leader: types.PublicKey{PublicKey: pubkey}, DisabledGasCosts: true, MAAActivationHeight: 1}},
 			}}, tx, ownerDB{c.owner}, &mockRebroadcast{})
 			require.ErrorIs(t, err, c.err)
 			if c.err != nil {

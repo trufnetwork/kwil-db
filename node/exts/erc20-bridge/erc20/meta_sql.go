@@ -727,11 +727,12 @@ func rowToEpoch(r *common.Row) (*Epoch, error) {
 
 // getActiveEpochs get current active epochs, at most two:
 // one collects all new rewards, and one waits to be confirmed.
+// Of the votes, it returns those with nonce 0.
 func getActiveEpochs(ctx context.Context, app *common.App, instanceID *types.UUID, fn func(*Epoch) error) error {
 	query := `
     {kwil_erc20_meta}SELECT e.id, e.created_at_block, e.created_at_unix, e.reward_root, e.reward_amount, e.ended_at, e.block_hash, e.confirmed, array_agg(v.voter::text || '-' || v.nonce::text ||'-' || v.signature::text) as votes
 	FROM epochs AS e
-	LEFT JOIN epoch_votes AS v ON v.epoch_id = e.id
+	LEFT JOIN epoch_votes AS v ON v.epoch_id = e.id AND v.nonce = 0
 	WHERE e.instance_id = $instance_id AND e.confirmed IS NOT true
     GROUP BY e.id, e.created_at_block, e.created_at_unix, e.reward_root, e.reward_amount, e.ended_at, e.block_hash, e.confirmed
     ORDER BY e.created_at_block ASC `
@@ -746,13 +747,13 @@ func getActiveEpochs(ctx context.Context, app *common.App, instanceID *types.UUI
 	})
 }
 
-// getEpochs gets epochs.
+// getEpochs gets epochs. Of the votes, it returns those with nonce 0.
 func getEpochs(ctx context.Context, app *common.App, instanceID *types.UUID, after int64, limit int64, fn func(*Epoch) error) error {
 	// NOTE: we cannot use array_agg on multiple columns in engine, the result rows won't match
 	query := `
 	{kwil_erc20_meta}SELECT e.id, e.created_at_block, e.created_at_unix, e.reward_root, e.reward_amount, e.ended_at, e.block_hash, e.confirmed, array_agg(v.voter::text || '-' || v.nonce::text ||'-' || v.signature::text) as votes
 	FROM epochs AS e
-	LEFT JOIN epoch_votes AS v ON v.epoch_id = e.id
+	LEFT JOIN epoch_votes AS v ON v.epoch_id = e.id AND v.nonce = 0
 	WHERE e.instance_id = $instance_id AND e.created_at_block > $after
 	GROUP BY e.id, e.created_at_block, e.created_at_unix, e.reward_root, e.reward_amount, e.ended_at, e.block_hash, e.confirmed
 	ORDER BY e.ended_at ASC LIMIT $limit`

@@ -261,9 +261,9 @@ func setupTestEpochData(t *testing.T, ctx context.Context, app *common.App, suff
 
 	// Insert validator signatures (3 signatures)
 	validators := []ethcommon.Address{
-		ethcommon.HexToAddress("0xValidator1000000000000000000000000000001"),
-		ethcommon.HexToAddress("0xValidator2000000000000000000000000000002"),
-		ethcommon.HexToAddress("0xValidator3000000000000000000000000000003"),
+		ethcommon.HexToAddress("0x1000000000000000000000000000000000000001"),
+		ethcommon.HexToAddress("0x2000000000000000000000000000000000000002"),
+		ethcommon.HexToAddress("0x3000000000000000000000000000000000000003"),
 	}
 
 	for i, validator := range validators {
@@ -279,11 +279,22 @@ func setupTestEpochData(t *testing.T, ctx context.Context, app *common.App, suff
 		`, map[string]any{
 			"epoch_id":  epochID,
 			"voter":     validator.Bytes(),
-			"nonce":     int64(i),
+			"nonce":     int64(0),
 			"signature": sig,
 		}, nil)
 		require.NoError(t, err)
 	}
+
+	// A proof holds the votes with nonce 0 only.
+	err = app.Engine.ExecuteWithoutEngineCtx(ctx, app.DB, `
+		{kwil_erc20_meta}INSERT INTO epoch_votes (epoch_id, voter, nonce, signature)
+		VALUES ($epoch_id, $voter, 7, $signature)
+	`, map[string]any{
+		"epoch_id":  epochID,
+		"voter":     validators[0].Bytes(),
+		"signature": make([]byte, 65),
+	}, nil)
+	require.NoError(t, err)
 
 	// Verify merkle tree structure
 	require.Equal(t, root, merkleRoot)

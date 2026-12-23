@@ -1369,7 +1369,7 @@ func (svc *Service) GetWithdrawalProof(ctx context.Context, req *userjson.Withdr
 	votesQuery := `
 		{kwil_erc20_meta}SELECT voter, signature
 		FROM epoch_votes
-		WHERE epoch_id = $epoch_id
+		WHERE epoch_id = $epoch_id AND nonce = 0
 		ORDER BY voter
 	`
 
