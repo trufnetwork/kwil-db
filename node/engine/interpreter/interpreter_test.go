@@ -3395,6 +3395,31 @@ func Test_NamespaceDropsCache(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Test_Checkpoint tests that restoring a checkpoint returns the engine to the
+// namespaces it had, to match a database transaction that is rolled back.
+func Test_Checkpoint(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t, nil, nil)
+	tx, err := db.BeginTx(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx) // always rollback
+
+	interp := newTestInterp(t, tx, nil, false)
+	create := func(tx sql.DB) error {
+		return interp.ExecuteWithoutEngineCtx(ctx, tx, `CREATE NAMESPACE test_ns;`, nil, nil)
+	}
+
+	tx2, err := tx.BeginTx(ctx)
+	require.NoError(t, err)
+	restore := interp.Checkpoint()
+	require.NoError(t, create(tx2))
+	require.NoError(t, tx2.Rollback(ctx))
+	restore()
+
+	require.NoError(t, create(tx))
+	require.ErrorIs(t, create(tx), engine.ErrNamespaceExists)
+}
+
 // There is a bug where an in-line select (a select used within an action that is not a standalone statement,
 // but rather part of a larger statement) does not work if the SELECT privileges are revoked. This is unexpected,
 // since privileges should not apply within actions.

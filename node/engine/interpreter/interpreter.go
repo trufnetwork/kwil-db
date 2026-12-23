@@ -127,6 +127,23 @@ func (t *ThreadSafeInterpreter) ExecuteWithoutEngineCtx(ctx context.Context, db 
 	return t.Execute(newInvalidEngineCtx(ctx), db, statement, params, fn)
 }
 
+// Checkpoint saves the state the engine keeps in memory, including the state of
+// its extensions, and returns a function that restores it. Call restore, at most
+// once, when the database transaction that the engine ran in is rolled back.
+func (t *ThreadSafeInterpreter) Checkpoint() (restore func()) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	saved := t.i.copy()
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+
+		t.i.apply(saved)
+		t.i.syncNamespaceManager()
+	}
+}
+
 // recursiveInterpreter is an interpreter that can call itself.
 // It is used for extensions that need to call back into the interpreter.
 type recursiveInterpreter struct {

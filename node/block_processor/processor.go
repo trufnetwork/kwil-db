@@ -450,6 +450,10 @@ func (bp *BlockProcessor) ExecuteBlock(ctx context.Context, req *ktypes.BlockExe
 		return nil, fmt.Errorf("failed to begin block transaction: %w", err)
 	}
 
+	if err := bp.txapp.Begin(ctx, req.Height); err != nil {
+		return nil, fmt.Errorf("failed to begin the block: %w", err)
+	}
+
 	// Phase A: Execute each kwil tx using savepoints within blockTx.
 	for i, tx := range req.Block.Txns {
 		identifier, err := authExt.GetIdentifier(tx.Signature.Type, tx.Sender)
