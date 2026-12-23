@@ -79,8 +79,8 @@ func maxCalls(namespace, action string) int {
 	return 1
 }
 
-// checkRawSender refuses a raw statement from anyone but the database owner. Like maxCalls, it is
-// a mempool rule and does not change consensus.
+// checkRawSender refuses a raw statement from anyone but the database owner. See
+// SetOwnerRawStatementsHeight.
 func checkRawSender(ctx *common.TxContext, dbTx sql.Executor) error {
 	res, err := dbTx.Execute(ctx.Ctx, "SELECT user_identifier FROM info.user_roles WHERE role_name = 'owner'")
 	if err != nil {

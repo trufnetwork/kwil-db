@@ -251,6 +251,12 @@ func (d *rawStatementRoute) PreTx(ctx *common.TxContext, svc *common.Service, tx
 }
 
 func (d *rawStatementRoute) InTx(ctx *common.TxContext, app *common.App, tx *types.Transaction) (types.TxCode, string, error) {
+	if ownerRawStatementsAt(ctx.BlockContext) {
+		if err := checkRawSender(ctx, app.DB); err != nil {
+			return types.CodeInvalidSender, "", err
+		}
+	}
+
 	err := app.Engine.Execute(makeEngineCtx(ctx), app.DB, d.statement, d.params, func(r *common.Row) error {
 		// we throw away all results for raw statements in a block
 		return nil
