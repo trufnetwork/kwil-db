@@ -467,3 +467,29 @@ func verifyTransaction(tx *types.Transaction) error {
 
 	return authExt.VerifySignature(tx.Sender, msg, tx.Signature)
 }
+
+func (bp *BlockProcessor) verifyBlockTx(tx *types.Transaction) error {
+	if err := checkTxComplete(tx); err != nil {
+		return err
+	}
+	if tx.Body.ChainID != "" && tx.Body.ChainID != bp.genesisParams.ChainID {
+		return fmt.Errorf("%w: %s", types.ErrWrongChain, tx.Body.ChainID)
+	}
+	return verifyTransaction(tx)
+}
+
+// VerifyTxSignatures verifies the chain ID and the signature of every transaction
+// in a block, as checkTx does for a transaction that enters the mempool. It
+// starts at the height set by SetBlockSignaturesHeight.
+func (bp *BlockProcessor) VerifyTxSignatures(blk *types.Block) error {
+	if !blockSignaturesAt(bp.genesisParams.ChainID, blk.Header.Height) {
+		return nil
+	}
+
+	for i, tx := range blk.Txns {
+		if err := bp.verifyBlockTx(tx); err != nil {
+			return fmt.Errorf("failed to verify transaction %d of the block: %w", i, err)
+		}
+	}
+	return nil
+}

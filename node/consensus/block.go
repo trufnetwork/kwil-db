@@ -11,6 +11,9 @@ import (
 	"github.com/trufnetwork/kwil-db/node/types"
 )
 
+// validateBlock checks that a block follows the last committed one and keeps to
+// the network parameters. The transaction signatures are verified by
+// VerifyTxSignatures.
 func (ce *ConsensusEngine) validateBlock(blk *ktypes.Block) error {
 	// Validate if this is the correct block proposal to be processed.
 	if blk.Header.Version != ktypes.BlockVersion {
@@ -66,7 +69,11 @@ func (ce *ConsensusEngine) validateBlock(blk *ktypes.Block) error {
 	// Ensure that the number of event and resolution IDs within validator vote transactions votes
 	// per transaction does not exceed the max consensus limit.
 	maxVotesPerTx := ce.ConsensusParams().MaxVotesPerTx
-	for _, txn := range blk.Txns {
+	for i, txn := range blk.Txns {
+		if txn.Body == nil || txn.Signature == nil {
+			return fmt.Errorf("transaction %d has no body or no signature", i)
+		}
+
 		if txn.Body.PayloadType == ktypes.PayloadTypeValidatorVoteBodies {
 			// unmarshal the payload
 			vote := &ktypes.ValidatorVoteBodies{}

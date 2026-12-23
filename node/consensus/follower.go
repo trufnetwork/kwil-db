@@ -224,10 +224,14 @@ func (ce *ConsensusEngine) processBlockProposal(ctx context.Context, blkPropMsg 
 
 	ce.log.Debug("Processing block proposal", "height", blkPropMsg.blk.Header.Height, "blkID", blkPropMsg.blkHash, "numTxs", blkPropMsg.blk.Header.NumTxns)
 
-	if err := ce.validateBlock(blkPropMsg.blk); err != nil {
-		sig, err := ktypes.SignVote(blkPropMsg.blkHash, false, nil, ce.privKey)
-		if err != nil {
-			return fmt.Errorf("error signing the voteInfo: %w", err)
+	err := ce.validateBlock(blkPropMsg.blk)
+	if err == nil {
+		err = ce.blockProcessor.VerifyTxSignatures(blkPropMsg.blk)
+	}
+	if err != nil {
+		sig, sigErr := ktypes.SignVote(blkPropMsg.blkHash, false, nil, ce.privKey)
+		if sigErr != nil {
+			return fmt.Errorf("error signing the voteInfo: %w", sigErr)
 		}
 		// go ce.ackBroadcaster(false, blkPropMsg.height, blkPropMsg.blkHash, nil, nil)
 		status := types.NackStatusInvalidBlock
@@ -398,6 +402,13 @@ func (ce *ConsensusEngine) processAndCommit(ctx context.Context, blk *ktypes.Blo
 	if err := ce.acceptCommitInfo(ci, blkID); err != nil {
 		ce.stateInfo.hasBlock.Store(oldH)
 		return fmt.Errorf("error validating commitInfo: %w", err)
+	}
+
+	// The signatures take the longest to verify, so they come last, once the
+	// validators' votes are known to be good.
+	if err := ce.blockProcessor.VerifyTxSignatures(blk); err != nil {
+		ce.stateInfo.hasBlock.Store(oldH)
+		return err
 	}
 
 	// accept the leader updates here
