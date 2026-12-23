@@ -226,12 +226,14 @@ func Test_Engine(t *testing.T) {
 			test.ExpectTxSuccess(t, client, ctx, tx)
 
 			// create two profiles: satoshi and megatron
-			tx, err = client.Execute(ctx, "", "create_profile", [][]any{
+			for _, profile := range [][]any{
 				{"satoshi", 32, "father of $btc"},
 				{"megatron", 1000000, "leader of the decepticons"},
-			}, opts)
-			require.NoError(t, err)
-			test.ExpectTxSuccess(t, client, ctx, tx)
+			} {
+				tx, err = client.Execute(ctx, "", "create_profile", [][]any{profile}, opts)
+				require.NoError(t, err)
+				test.ExpectTxSuccess(t, client, ctx, tx)
+			}
 
 			// create three posts, all responding to each other
 			tx, err = client.Execute(ctx, "", "create_post", [][]any{

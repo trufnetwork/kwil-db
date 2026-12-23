@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 
 	"github.com/trufnetwork/kwil-db/common"
@@ -63,10 +64,41 @@ func (m *mempool) accountInfoSafe(ctx context.Context, tx sql.Executor, acctID *
 // errArgsNotDecodable is returned when an action call's arguments do not decode.
 var errArgsNotDecodable = errors.New("transaction arguments do not decode")
 
+var (
+	errTooManyCalls   = errors.New("too many calls in one transaction")
+	errRawNotForOwner = errors.New("only the database owner can send raw statements")
+)
+
+// maxCalls is how many times one execute transaction may call its action. sdk-js sends one
+// insert_records call per record, so that action gets more room.
+func maxCalls(namespace, action string) int {
+	ns := strings.ToLower(namespace)
+	if (ns == "" || ns == "main") && strings.ToLower(action) == "insert_records" {
+		return 100
+	}
+	return 1
+}
+
+// checkRawSender refuses a raw statement from anyone but the database owner. Like maxCalls, it is
+// a mempool rule and does not change consensus.
+func checkRawSender(ctx *common.TxContext, dbTx sql.Executor) error {
+	res, err := dbTx.Execute(ctx.Ctx, "SELECT user_identifier FROM info.user_roles WHERE role_name = 'owner'")
+	if err != nil {
+		return err
+	}
+	for _, row := range res.Rows {
+		if owner, ok := row[0].(string); ok && strings.EqualFold(owner, ctx.Caller) {
+			return nil
+		}
+	}
+	return errRawNotForOwner
+}
+
 // checkArgsDecode decodes the arguments of an execute or maa_exec payload the
 // way the route does when the transaction runs in a block. A transaction whose
 // arguments fail here would only fail in the block, so it is not admitted, and
-// a node that cannot decode such a value never sees it in a block.
+// a node that cannot decode such a value never sees it in a block. It also refuses
+// an execute payload with too many calls.
 func checkArgsDecode(tx *types.Transaction) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -78,6 +110,9 @@ func checkArgsDecode(tx *types.Transaction) (err error) {
 		action := &types.ActionExecution{}
 		if action.UnmarshalBinary(tx.Body.Payload) != nil {
 			return nil // the route fails it with an encoding error, without decoding
+		}
+		if n, limit := len(action.Arguments), maxCalls(action.Namespace, action.Action); n > limit {
+			return fmt.Errorf("%w: %d, limit %d", errTooManyCalls, n, limit)
 		}
 		for _, arg := range action.Arguments {
 			for _, val := range arg {
@@ -143,8 +178,16 @@ func (m *mempool) applyTransaction(ctx *common.TxContext, tx *types.Transaction,
 
 	// Arguments that do not decode would fail the transaction in the block.
 	// Refusing them here keeps them out of blocks altogether.
-	if err := checkArgsDecode(tx); err != nil {
+	if err := checkArgsDecode(tx); errors.Is(err, errTooManyCalls) {
+		return err
+	} else if err != nil {
 		return fmt.Errorf("%w: %v", errArgsNotDecodable, err)
+	}
+
+	if tx.Body.PayloadType == types.PayloadTypeRawStatement {
+		if err := checkRawSender(ctx, dbTx); err != nil {
+			return err
+		}
 	}
 
 	// Migration proposals and its approvals are not allowed once the migration is approved
