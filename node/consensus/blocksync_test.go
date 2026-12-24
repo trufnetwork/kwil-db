@@ -223,6 +223,7 @@ type testBlockProcessor struct {
 	// execute is called with the number of each execution, counting from 1,
 	// and gives the app hash the block runs to, or the error that fails it.
 	execute     func(n int32) (ktypes.Hash, error)
+	verify      func(blk *ktypes.Block) error // accepts any block if nil
 	rollbackErr error
 	executions  atomic.Int32
 	rollbacks   atomic.Int32
@@ -244,6 +245,12 @@ func (bp *testBlockProcessor) SetCallbackFns(applyBlockFn blockprocessor.Broadca
 }
 func (bp *testBlockProcessor) PrepareProposal(ctx context.Context, txs []*types.Tx) ([]*ktypes.Transaction, []*ktypes.Transaction, error) {
 	return nil, nil, nil
+}
+func (bp *testBlockProcessor) VerifyTxSignatures(blk *ktypes.Block) error {
+	if bp.verify != nil {
+		return bp.verify(blk)
+	}
+	return nil
 }
 func (bp *testBlockProcessor) ExecuteBlock(ctx context.Context, req *ktypes.BlockExecRequest, syncing bool) (*ktypes.BlockExecResult, error) {
 	n := bp.executions.Add(1)
