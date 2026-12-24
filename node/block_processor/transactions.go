@@ -354,9 +354,13 @@ func (bp *BlockProcessor) BroadcastVoteIDTx(ctx context.Context, db sql.DB) erro
 		return nil
 	}
 
+	// This runs while a block is executed, and only on validators. Whether this
+	// node's mempool takes the vote says nothing about the block, so it must not
+	// fail it. The events stay unmarked, and the next block sends the vote again.
 	_, _, err = bp.broadcastTxFn(ctx, tx, 0)
 	if err != nil {
-		return err
+		bp.log.Warn("could not broadcast the voteID transaction, will try again with the next block", "error", err)
+		return nil
 	}
 
 	return bp.events.MarkBroadcasted(ctx, ids)
