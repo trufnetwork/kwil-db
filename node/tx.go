@@ -23,7 +23,6 @@ var (
 )
 
 const (
-	txReadLimit         = 30_000_000
 	defaultTxAnnTimeout = 5 * time.Second // time to Write tx ann to peer
 )
 
@@ -31,9 +30,9 @@ var (
 	defaultTxAnnRespTimeout = defaultTxAnnTimeout // time to wait for get response or a hangup
 )
 
-func getTx(ctx context.Context, txHash types.Hash, peer peer.ID, host host.Host) ([]byte, error) {
+func getTx(ctx context.Context, txHash types.Hash, peer peer.ID, host host.Host, readLimit int64) ([]byte, error) {
 	resID, _ := newTxHashReq(txHash).MarshalBinary()
-	rawTx, err := requestFrom(ctx, host, peer, resID, ProtocolIDTx, txReadLimit)
+	rawTx, err := requestFrom(ctx, host, peer, resID, ProtocolIDTx, readLimit)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, errors.Join(err, ErrTxNotFound)
@@ -43,8 +42,8 @@ func getTx(ctx context.Context, txHash types.Hash, peer peer.ID, host host.Host)
 	return rawTx, nil
 }
 
-func requestTx(rw io.ReadWriter, reqMsg []byte) ([]byte, error) {
-	content, err := request(rw, reqMsg, txReadLimit)
+func requestTx(rw io.ReadWriter, reqMsg []byte, readLimit int64) ([]byte, error) {
+	content, err := request(rw, reqMsg, readLimit)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, ErrTxNotFound
@@ -54,10 +53,16 @@ func requestTx(rw io.ReadWriter, reqMsg []byte) ([]byte, error) {
 	return content, nil
 }
 
+// txReadLimit is how much to read of a transaction. The size the mempool goes
+// by is a few bytes less than what is sent.
+func (n *Node) txReadLimit() int64 {
+	return n.mp.MaxTxSize() + 64
+}
+
 func (n *Node) getTx(ctx context.Context, txHash types.Hash) ([]byte, error) {
 	for _, peer := range n.peers() {
 		n.log.Info("requesting tx", "hash", txHash, "peer", peer)
-		raw, err := getTx(ctx, txHash, peer, n.host)
+		raw, err := getTx(ctx, txHash, peer, n.host, n.txReadLimit())
 		if errors.Is(err, ErrTxNotFound) {
 			n.log.Warnf("transaction not available on %v", peer)
 			continue
@@ -86,6 +91,7 @@ func (n *Node) getTxWithRetry(ctx context.Context, txHash types.Hash, baseDelay 
 		n.log.Warnf("unable to retrieve tx %v (%v), waiting to retry", txHash, err)
 		select {
 		case <-ctx.Done():
+			return nil, ErrTxNotFound
 		case <-time.After(baseDelay):
 		}
 		baseDelay *= 2
@@ -99,11 +105,18 @@ func (n *Node) getTxWithRetry(ctx context.Context, txHash types.Hash, baseDelay 
 func (n *Node) txGetStreamHandler(s network.Stream) {
 	defer s.Close()
 
+	s.SetReadDeadline(time.Now().Add(reqRWTimeout))
 	var req txHashReq
 	if _, err := req.ReadFrom(s); err != nil {
 		n.log.Warn("bad get tx req", "error", err)
 		return
 	}
+
+	txGetTimeout := defaultTxGetTimeout
+	if n.blockSyncCfg != nil {
+		txGetTimeout = blockSyncTimeout(n.blockSyncCfg.TxGetTimeout, defaultTxGetTimeout)
+	}
+	s.SetWriteDeadline(time.Now().Add(txGetTimeout))
 
 	// first check mempool
 	ntx := n.mp.Get(req.Hash)

@@ -61,12 +61,14 @@ func (n *Node) txAnnStreamHandler(s network.Stream) {
 	// t0 := time.Now(); log.Printf("retrieving new tx: %q", txid)
 
 	// First try to get from this stream.
-	rawTx, err := requestTx(s, []byte(getMsg))
+	rawTx, err := requestTx(s, []byte(getMsg), n.txReadLimit())
 	if err != nil {
 		n.log.Warnf("announcer failed to provide %v due to error %v, trying other peers", txHash, err)
 		// Since we are aware, ask other peers. we could also put this in a goroutine
 		s.Close() // close the announcers stream first
-		rawTx, err = n.getTxWithRetry(context.TODO(), txHash, 500*time.Millisecond, 10)
+		ctx, cancel := context.WithTimeout(context.Background(), txGetTimeout)
+		rawTx, err = n.getTxWithRetry(ctx, txHash, 500*time.Millisecond, 10)
+		cancel()
 		if err != nil {
 			n.log.Errorf("unable to retrieve tx %v: %v", txHash, err)
 			return

@@ -54,6 +54,13 @@ func (mp *Mempool) SetMaxTxSize(maxBytes int64) {
 	mp.maxTxSize = maxBytes
 }
 
+// MaxTxSize returns the maximum allowed transaction size in bytes.
+func (mp *Mempool) MaxTxSize() int64 {
+	mp.mtx.RLock()
+	defer mp.mtx.RUnlock()
+	return mp.maxTxSize
+}
+
 // CapMaxTxSize updates the maximum allowed transaction size based on the
 // network parameter maxBlockSize.
 func (mp *Mempool) CapMaxTxSize(maxBlockSize int64) {

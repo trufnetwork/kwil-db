@@ -75,6 +75,7 @@ type TxGetter interface {
 
 type MemPool interface {
 	Size() (count, bts int)
+	MaxTxSize() int64 // in bytes, no larger transaction is stored
 	Get(Hash) *Tx
 	Remove(Hash)
 	Store(*Tx) error

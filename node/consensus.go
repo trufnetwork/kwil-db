@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding"
@@ -12,6 +11,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"time"
 
 	ktypes "github.com/trufnetwork/kwil-db/core/types"
 	"github.com/trufnetwork/kwil-db/node/peers"
@@ -117,7 +117,7 @@ func (bp *blockProp) ReadFrom(r io.Reader) (int64, error) {
 		return n, err
 	}
 	n += 8
-	if sigLen > 1000 { // TODO: smarter sanity check
+	if sigLen < 0 || sigLen > 1000 { // TODO: smarter sanity check
 		return n, errors.New("invalid signature length")
 	}
 	bp.LeaderSig = make([]byte, sigLen)
@@ -131,6 +131,9 @@ func (bp *blockProp) ReadFrom(r io.Reader) (int64, error) {
 		return n, err
 	}
 	n += 8
+	if pubkeyLen < 0 || pubkeyLen > 1000 {
+		return n, errors.New("invalid public key length")
+	}
 	bp.SenderPubKey = make([]byte, pubkeyLen)
 	nr, err = io.ReadFull(r, bp.SenderPubKey)
 	n += int64(nr)
@@ -241,6 +244,7 @@ func (n *Node) blkPropStreamHandler(s network.Stream) {
 		return
 	}
 
+	s.SetReadDeadline(time.Now().Add(reqRWTimeout))
 	var prop blockProp
 	_, err := prop.ReadFrom(s)
 	if err != nil {
@@ -290,16 +294,15 @@ func (n *Node) blkPropStreamHandler(s network.Stream) {
 		return
 	}
 
-	_, err = s.Write([]byte(getMsg))
-	if err != nil {
-		n.log.Warnf("failed to request block proposal contents: %w", err)
-		return
+	// The sender gives itself this long to send the block, see announceBlkProp.
+	blkSendTimeout := defaultBlkSendTimeout
+	if n.blockSyncCfg != nil {
+		blkSendTimeout = blockSyncTimeout(n.blockSyncCfg.BlockSendTimeout, defaultBlkSendTimeout)
 	}
-
-	rd := bufio.NewReader(s)
-	blkProp, err := io.ReadAll(rd)
+	s.SetDeadline(time.Now().Add(blkSendTimeout))
+	blkProp, err := request(s, []byte(getMsg), blkReadLimit)
 	if err != nil {
-		n.log.Warnf("failed to read block proposal contents: %w", err)
+		n.log.Warnf("failed to get block proposal contents: %v", err)
 		return
 	}
 

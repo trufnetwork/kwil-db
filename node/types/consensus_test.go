@@ -87,6 +87,11 @@ func TestConsensusReset_UnmarshalInvalid(t *testing.T) {
 			data:    bytes.Repeat([]byte{1}, 9),
 			wantErr: true,
 		},
+		{
+			name:    "more transactions than data",
+			data:    append([]byte{1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0}, make([]byte, 2*HashLen-1)...),
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {

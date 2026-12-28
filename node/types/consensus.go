@@ -50,6 +50,9 @@ func (cr *ConsensusReset) UnmarshalBinary(data []byte) error {
 	if err := binary.Read(buf, binary.LittleEndian, &numTxIDs); err != nil {
 		return err
 	}
+	if numTxIDs > uint64(buf.Len()/HashLen) {
+		return errors.New("invalid ConsensusReset transaction count")
+	}
 	cr.TxIDs = make([]Hash, numTxIDs)
 
 	for i := range cr.TxIDs {
