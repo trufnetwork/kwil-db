@@ -289,8 +289,8 @@ const applyRetries = 3
 // many transactions as the header counts, so the merkle root settles which.
 // What processAndCommit checks beyond that is how the block fits our own chain,
 // so a block that passes here and fails there fails on our side, and stays
-// fatal. The one exception is ci's parameter updates, which only running the
-// block can check; see processAndCommit. Call it with ce.state.mtx held.
+// fatal. The updates listed in ci are not checked, since commit keeps the ones
+// the block makes. Call it with ce.state.mtx held.
 func (ce *ConsensusEngine) decodeCommitted(rawBlk []byte, ci *ktypes.CommitInfo, blkID types.Hash) (*ktypes.Block, error) {
 	blk, err := ktypes.DecodeBlock(rawBlk)
 	if err != nil {

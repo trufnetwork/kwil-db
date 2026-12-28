@@ -222,12 +222,14 @@ type testBlockProcessor struct {
 	recheckTxsFunc func(ctx context.Context, height int64, timestamp time.Time) error
 	// execute is called with the number of each execution, counting from 1,
 	// and gives the app hash the block runs to, or the error that fails it.
-	execute     func(n int32) (ktypes.Hash, error)
-	verify      func(blk *ktypes.Block) error // accepts any block if nil
-	rollbackErr error
-	executions  atomic.Int32
-	rollbacks   atomic.Int32
-	params      *ktypes.NetworkParameters // the zero parameters if nil
+	execute      func(n int32) (ktypes.Hash, error)
+	verify       func(blk *ktypes.Block) error // accepts any block if nil
+	rollbackErr  error
+	executions   atomic.Int32
+	rollbacks    atomic.Int32
+	params       *ktypes.NetworkParameters // the zero parameters if nil
+	validators   []*ktypes.Validator
+	onValidators func() // called for each GetValidators
 }
 
 func (bp *testBlockProcessor) RecheckTxs(ctx context.Context, height int64, timestamp time.Time) error {
@@ -274,7 +276,12 @@ func (bp *testBlockProcessor) Close() error { return nil }
 func (bp *testBlockProcessor) CheckTx(ctx context.Context, tx *types.Tx, height int64, blockTime time.Time, recheck bool) error {
 	return nil
 }
-func (bp *testBlockProcessor) GetValidators() []*ktypes.Validator { return nil }
+func (bp *testBlockProcessor) GetValidators() []*ktypes.Validator {
+	if bp.onValidators != nil {
+		bp.onValidators()
+	}
+	return bp.validators
+}
 func (bp *testBlockProcessor) ConsensusParams() *ktypes.NetworkParameters {
 	if bp.params != nil {
 		return bp.params
@@ -586,28 +593,173 @@ func followingBlock(t *testing.T, ce *ConsensusEngine, key crypto.PrivateKey, ap
 	return blk, signedBy(t, blk.Hash(), appHash, key)
 }
 
-// The votes in a commit info are for the app hash, which covers the block's
-// parameter updates, but not for the commit info's own list of them. Only
-// running the block can check that list. When the app hash comes out right
-// and the list does not match, the block is rolled back and asked for again.
-func TestReplayBlockFromNetwork_AsksAgainForChangedParameterUpdates(t *testing.T) {
-	var asked, rejected atomic.Int32
+// changeUpdates puts updates in ci that its block does not make. The votes in
+// a commit info are for the app hash, which covers the block's updates, but not
+// for the commit info's own lists of them, so ci still has the votes it needs.
+func changeUpdates(t *testing.T, ci *ktypes.CommitInfo) {
+	pub := newKey(t).Public()
+	ci.ParamUpdates = ktypes.ParamUpdates{ktypes.ParamNameMaxBlockSize: int64(5)}
+	ci.ValidatorUpdates = []*ktypes.Validator{{
+		AccountID: ktypes.AccountID{Identifier: pub.Bytes(), KeyType: pub.Type()},
+		Power:     1,
+	}}
+}
+
+// requireOwnUpdates checks that ce committed block 2 and kept the updates that
+// the block made, which are none.
+func requireOwnUpdates(t *testing.T, ce *ConsensusEngine) {
+	t.Helper()
+	require.Empty(t, ce.haltChan, "the node goes on")
+	require.EqualValues(t, 2, ce.lastCommitHeight())
+	_, _, stored, err := ce.blockStore.GetByHeight(2)
+	require.NoError(t, err)
+	require.Len(t, stored.Votes, 1)
+	require.Empty(t, stored.ParamUpdates)
+	require.Empty(t, stored.ValidatorUpdates)
+}
+
+// A block fetched with changed updates is the right block, so it is applied,
+// with the updates this node computed.
+func TestReplayBlockFromNetwork_KeepsItsOwnUpdates(t *testing.T) {
 	var blk *ktypes.Block
 	var ci *ktypes.CommitInfo
-	ce := replayEngine(0, func(ctx context.Context, h int64) (types.Hash, []byte, *ktypes.CommitInfo, int64, func(), error) {
-		if h != 2 || asked.Add(1) > 1 {
+	ce := committingEngine(t, &testBlockProcessor{}, func(ctx context.Context, h int64) (types.Hash, []byte, *ktypes.CommitInfo, int64, func(), error) {
+		if h != 2 {
 			return types.Hash{}, nil, nil, 0, nil, types.ErrBlkNotFound
 		}
-		return blk.Hash(), ktypes.EncodeBlock(blk), ci, 2, func() { rejected.Add(1) }, nil
-	}, nil)
+		return blk.Hash(), ktypes.EncodeBlock(blk), ci, 2, func() {}, nil
+	})
 	blk, ci = followingBlock(t, ce, newKey(t), ktypes.Hash{})
-	ci.ParamUpdates = ktypes.ParamUpdates{ktypes.ParamNameMaxBlockSize: int64(5)}
+	changeUpdates(t, ci)
 
 	require.NoError(t, replayWithin(t, ce, 10*time.Second))
-	require.EqualValues(t, 1, rejected.Load())
-	require.EqualValues(t, 2, asked.Load(), "block 2 was asked for again")
-	require.EqualValues(t, 1, ce.stateInfo.hasBlock.Load(), "block 2 was rolled back")
-	require.Nil(t, ce.state.blockRes)
+	requireOwnUpdates(t, ce)
+}
+
+// The same goes for a block that is announced.
+func TestCommitBlockKeepsItsOwnUpdates(t *testing.T) {
+	ce := committingEngine(t, &testBlockProcessor{}, nil)
+	blk, ci := followingBlock(t, ce, newKey(t), ktypes.Hash{})
+	changeUpdates(t, ci)
+
+	require.NoError(t, ce.commitBlock(context.Background(), blk, ci, blk.Hash(), func() {}))
+	requireOwnUpdates(t, ce)
+	require.NotEmpty(t, ci.ParamUpdates, "the commit info may be in use elsewhere and stays as it is")
+}
+
+// A block is not wanted, and so neither fetched nor announced on, without the
+// votes of the validators. That goes for every role.
+func TestAcceptCommitNeedsTheVotes(t *testing.T) {
+	ce := committingEngine(t, &testBlockProcessor{}, nil)
+	blk, ci := followingBlock(t, ce, newKey(t), ktypes.Hash{})
+	noVotes := &ktypes.CommitInfo{AppHash: ci.AppHash}
+	for _, role := range []types.Role{types.RoleSentry, types.RoleValidator, types.RoleLeader} {
+		ce.role.Store(role)
+		require.False(t, ce.AcceptCommit(2, blk.Hash(), blk.Header, noVotes, nil), role)
+		require.False(t, ce.AcceptCommit(2, blk.Hash(), blk.Header, signedBy(t, blk.Hash(), ci.AppHash, newKey(t)), nil), role)
+		require.True(t, ce.AcceptCommit(2, blk.Hash(), blk.Header, ci, nil), role)
+	}
+}
+
+// Each validator has one vote, so one listed again does not make a majority.
+func TestVerifyVotesTakesOneVotePerValidator(t *testing.T) {
+	v1, v2, v3 := newKey(t), newKey(t), newKey(t)
+	ce, id := committedEngine(v1, v2, v3), ktypes.Hash{8}
+	require.NoError(t, ce.verifyVotes(signedBy(t, id, ktypes.Hash{9}, v1, v2), id))
+	require.ErrorContains(t, ce.verifyVotes(signedBy(t, id, ktypes.Hash{9}, v1), id), "not enough acks")
+	require.ErrorContains(t, ce.verifyVotes(signedBy(t, id, ktypes.Hash{9}, v1, v1), id), "more than one vote")
+}
+
+// The announcement of the next block is checked against the validators the last
+// one left, so they are in place by the time its height is.
+func TestCommitSetsTheValidatorsBeforeTheHeight(t *testing.T) {
+	var ce *ConsensusEngine
+	var seen []int64
+	ce = committingEngine(t, &testBlockProcessor{onValidators: func() {
+		seen = append(seen, ce.stateInfo.height)
+	}}, nil)
+	blk, ci := followingBlock(t, ce, newKey(t), ktypes.Hash{})
+	require.NoError(t, ce.commitBlock(context.Background(), blk, ci, blk.Hash(), func() {}))
+	require.Equal(t, []int64{1}, seen)
+	require.EqualValues(t, 2, ce.stateInfo.height)
+}
+
+// What a peer sends as a key is not repeated in full.
+func TestVerifyVotesKeepsItsErrorsShort(t *testing.T) {
+	ce := committedEngine(newKey(t))
+	ci := signedBy(t, ktypes.Hash{8}, ktypes.Hash{9}, newKey(t))
+	ci.Votes[0].Signature.PubKey = make([]byte, 5000)
+	err := ce.verifyVotes(ci, ktypes.Hash{8})
+	require.ErrorContains(t, err, "non-validator")
+	require.Less(t, len(err.Error()), 200)
+}
+
+// Announcements are looked at while blocks are committed, which can change the
+// validators.
+func TestAcceptCommitWhileTheValidatorsChange(t *testing.T) {
+	key := newKey(t)
+	pub := key.Public()
+	bp := &testBlockProcessor{validators: []*ktypes.Validator{{
+		AccountID: ktypes.AccountID{Identifier: pub.Bytes(), KeyType: pub.Type()},
+		Power:     1,
+	}}}
+	ce := committingEngine(t, bp, nil)
+	blk, ci := followingBlock(t, ce, key, ktypes.Hash{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			ce.updateValidatorSetAndRole()
+		}
+	}()
+	for range 200 {
+		require.True(t, ce.AcceptCommit(2, blk.Hash(), blk.Header, ci, nil))
+	}
+	<-done
+}
+
+// The votes come first here too: nothing in a block is looked at without them.
+func TestCommitBlockLooksAtTheVotesBeforeTheBlock(t *testing.T) {
+	ce := committingEngine(t, &testBlockProcessor{}, nil)
+	good, _ := followingBlock(t, ce, newKey(t), ktypes.Hash{})
+	hdr := good.Header
+	bad := ktypes.NewBlock(2, hdr.PrevHash, hdr.PrevAppHash, ktypes.Hash{1}, hdr.NetworkParamsHash, hdr.Timestamp, nil)
+
+	err := ce.commitBlock(context.Background(), bad, &ktypes.CommitInfo{}, bad.Hash(), func() {})
+	require.ErrorContains(t, err, "verifying votes")
+	require.EqualValues(t, 1, ce.stateInfo.hasBlock.Load())
+}
+
+// A validator that has run a block already checks the votes of the commit info
+// before it compares app hashes, and still takes the right one after.
+func TestCommitBlockChecksTheVotesFirst(t *testing.T) {
+	ctx, key := context.Background(), newKey(t)
+	ranBlock := func(t *testing.T) (*ConsensusEngine, *ktypes.Block, *ktypes.CommitInfo) {
+		ce := committingEngine(t, &testBlockProcessor{}, nil)
+		blk, ci := followingBlock(t, ce, key, ktypes.Hash{})
+		ce.role.Store(types.RoleValidator)
+		ce.state.blkProp = &blockProposal{height: 2, blkHash: blk.Hash(), blk: blk}
+		ce.state.blockRes = &blockResult{}
+		return ce, blk, ci
+	}
+
+	t.Run("without votes", func(t *testing.T) {
+		ce, blk, ci := ranBlock(t)
+		noVotes := &ktypes.CommitInfo{AppHash: ktypes.Hash{7}}
+		require.ErrorContains(t, ce.commitBlock(ctx, blk, noVotes, blk.Hash(), func() {}), "verifying votes")
+		require.Empty(t, ce.haltChan)
+
+		changeUpdates(t, ci)
+		require.NoError(t, ce.commitBlock(ctx, blk, ci, blk.Hash(), func() {}))
+		requireOwnUpdates(t, ce)
+	})
+
+	t.Run("votes for another app hash", func(t *testing.T) {
+		ce, blk, _ := ranBlock(t)
+		require.NoError(t, ce.commitBlock(ctx, blk, signedBy(t, blk.Hash(), ktypes.Hash{7}, key), blk.Hash(), func() {}))
+		require.Contains(t, <-ce.haltChan, "Incorrect AppHash")
+		require.EqualValues(t, 1, ce.lastCommitHeight())
+	})
 }
 
 // A block the validators committed that runs to another app hash is this

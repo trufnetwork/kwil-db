@@ -140,6 +140,12 @@ func (ce *ConsensusEngine) AcceptCommit(height int64, blkID types.Hash, hdr *kty
 		return false
 	}
 
+	// Without the votes, the block is neither fetched nor announced on.
+	if err := ce.verifyVotes(ci, blkID); err != nil {
+		ce.log.Warn("Ignoring a block announcement", "height", height, "blockID", blkID, "error", err)
+		return false
+	}
+
 	// Ensure that the leader update is valid, i.e the new leader is a validator.
 	if hdr.NewLeader != nil {
 		candidate := hdr.NewLeader
@@ -153,11 +159,6 @@ func (ce *ConsensusEngine) AcceptCommit(height int64, blkID types.Hash, hdr *kty
 	// check if there are any leader updates in the block header
 	updatedLeader, leaderUpdated := ci.ParamUpdates[ktypes.ParamNameLeader]
 	if leaderUpdated {
-		// accept this new leader only if the commitInfo votes are correctly validated
-		if err := ce.verifyVotes(ci, blkID); err != nil {
-			ce.log.Error("Error verifying votes", "error", err)
-			return false
-		}
 		leader := (updatedLeader.(ktypes.PublicKey)).PublicKey
 
 		ce.log.Infof("Received block with leader update, new leader: %s  old leader: %s", hex.EncodeToString(leader.Bytes()), hex.EncodeToString(ce.leader.Bytes()))
@@ -349,21 +350,18 @@ func (ce *ConsensusEngine) commitBlock(ctx context.Context, blk *ktypes.Block, c
 		return fmt.Errorf("block %d already processed, duplicate commitBlock %s", oldH, blkID)
 	}
 
-	if !ce.state.blockRes.paramUpdates.Equals(ci.ParamUpdates) { // this is absorbed in apphash anyway, but helps diagnostics
-		haltR := fmt.Sprintf("Incorrect ParamUpdates, halting the node. received: %s, computed: %s", ci.ParamUpdates, ce.state.blockRes.paramUpdates)
-		ce.sendHalt(haltR)
-		return nil
+	// The votes come first: the app hash is only worth comparing when it is the
+	// one the validators voted for.
+	if err := ce.acceptCommitInfo(ci, ce.state.blkProp.blkHash); err != nil {
+		ce.stateInfo.hasBlock.Store(oldH)
+		ce.log.Error("Error validating commitInfo", "error", err)
+		return err
 	}
 
 	if ce.state.blockRes.appHash != ci.AppHash {
 		haltR := fmt.Sprintf("Incorrect AppHash, halting the node. received: %s, computed: %s", ci.AppHash, ce.state.blockRes.appHash)
 		ce.sendHalt(haltR)
 		return nil
-	}
-
-	if err := ce.acceptCommitInfo(ci, ce.state.blkProp.blkHash); err != nil {
-		ce.log.Error("Error validating commitInfo", "error", err)
-		return err
 	}
 
 	// Commit the block
@@ -392,20 +390,19 @@ func (ce *ConsensusEngine) processAndCommit(ctx context.Context, blk *ktypes.Blo
 	}
 
 	// A block that fails these checks gives the height back, so that the
-	// committed block can still be processed for it.
-	if err := ce.validateBlock(blk); err != nil {
-		ce.stateInfo.hasBlock.Store(oldH)
-		return err
-	}
-
-	// ensure that the commit info is valid
+	// committed block can still be processed for it. The votes come first, so
+	// that the rest is only done for a block the validators committed.
 	if err := ce.acceptCommitInfo(ci, blkID); err != nil {
 		ce.stateInfo.hasBlock.Store(oldH)
 		return fmt.Errorf("error validating commitInfo: %w", err)
 	}
 
-	// The signatures take the longest to verify, so they come last, once the
-	// validators' votes are known to be good.
+	if err := ce.validateBlock(blk); err != nil {
+		ce.stateInfo.hasBlock.Store(oldH)
+		return err
+	}
+
+	// The signatures take the longest to verify, so they come last.
 	if err := ce.blockProcessor.VerifyTxSignatures(blk); err != nil {
 		ce.stateInfo.hasBlock.Store(oldH)
 		return err
@@ -467,22 +464,6 @@ func (ce *ConsensusEngine) processAndCommit(ctx context.Context, blk *ktypes.Blo
 		return errors.New(haltR)
 	}
 
-	// The votes are for the app hash, which covers the parameter updates, but
-	// not for ci.ParamUpdates itself. With the app hash right, updates that
-	// differ are the commit info's, so a block fetched while syncing is rolled
-	// back and fetched again.
-	if computed := ce.state.blockRes.paramUpdates; !computed.Equals(ci.ParamUpdates) {
-		if syncing {
-			if err := ce.rollbackState(ctx); err != nil {
-				return fmt.Errorf("error rolling back block %d: %w", blk.Header.Height, err)
-			}
-			return fmt.Errorf("%w: parameter updates %s, computed %s", errUncommittedBlock, ci.ParamUpdates, computed)
-		}
-		haltR := fmt.Sprintf("processAndCommit: Incorrect ParamUpdates, halting the node. received: %s, computed: %s", ci.ParamUpdates, computed)
-		ce.sendHalt(haltR)
-		return errors.New(haltR)
-	}
-
 	if err := ce.commit(ctx, syncing); err != nil {
 		return fmt.Errorf("error committing block: %w", err)
 	}
@@ -511,12 +492,17 @@ func (ce *ConsensusEngine) acceptCommitInfo(ci *ktypes.CommitInfo, blkID ktypes.
 func (ce *ConsensusEngine) verifyVotes(ci *ktypes.CommitInfo, blkID ktypes.Hash) error {
 	// Validate CommitInfo
 	var acks int
+	voted := make(map[string]bool, len(ce.validatorSet))
 	for _, vote := range ci.Votes {
-		// vote is from a validator
-		_, ok := ce.validatorSet[hex.EncodeToString(vote.Signature.PubKey)]
-		if !ok {
-			return fmt.Errorf("vote is from a non-validator: %s", hex.EncodeToString(vote.Signature.PubKey))
+		// vote is from a validator, and the only one from it
+		voter := hex.EncodeToString(vote.Signature.PubKey)
+		if _, ok := ce.validatorSet[voter]; !ok {
+			return fmt.Errorf("vote is from a non-validator: %.66s", voter)
 		}
+		if voted[voter] {
+			return fmt.Errorf("more than one vote from validator %s", voter)
+		}
+		voted[voter] = true
 
 		err := vote.Verify(blkID, ci.AppHash)
 		if err != nil {
