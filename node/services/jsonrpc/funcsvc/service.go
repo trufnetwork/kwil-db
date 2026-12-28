@@ -72,6 +72,10 @@ func (svc *Service) Methods() map[jsonrpc.Method]rpcserver.MethodDef {
 // This only verifies the signature against known kwil-db singing schema, which
 // is determined by the signature's type.
 func (Service) VerifySignature(_ context.Context, req *function.VerifySignatureRequest) (*function.VerifySignatureResponse, *jsonrpc.Error) {
+	if req.Signature == nil {
+		return nil, jsonrpc.NewError(jsonrpc.ErrorInvalidParams, "missing signature", nil)
+	}
+
 	convSignature := auth.Signature{
 		Data: req.Signature.SignatureBytes,
 		Type: req.Signature.SignatureType,
