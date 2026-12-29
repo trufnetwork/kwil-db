@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jpillora/backoff"
@@ -87,6 +88,14 @@ func (ce *ConsensusEngine) leaderBlockSync(ctx context.Context) error {
 // replayBlockFromNetwork attempts to synchronize the local node with the network by fetching
 // and processing blocks from peers.
 func (ce *ConsensusEngine) replayBlockFromNetwork(ctx context.Context) error {
+	return ce.replayBlocks(ctx, math.MaxInt64)
+}
+
+// replayBlocks is replayBlockFromNetwork, but with a height for upTo it stops
+// once it has applied that block, or when it does not get or cannot apply the
+// next one. Asking for a block no peer has yet, or asking again, can take many
+// seconds, and the node takes no announced block in that time.
+func (ce *ConsensusEngine) replayBlocks(ctx context.Context, upTo int64) error {
 	var startHeight, height int64
 	startHeight = ce.lastCommitHeight() + 1
 	height = startHeight
@@ -97,7 +106,7 @@ func (ce *ConsensusEngine) replayBlockFromNetwork(ctx context.Context) error {
 	fetch := ce.blkRequester
 	var pf *prefetcher
 	prefetchFrom := func(h int64) {
-		if ce.prefetchBytes > 0 {
+		if ce.prefetchBytes > 0 && h < upTo {
 			pf = newPrefetcher(ctx, ce.blkRequester, h, ce.prefetchBytes)
 			fetch = pf.get
 		}
@@ -119,7 +128,7 @@ func (ce *ConsensusEngine) replayBlockFromNetwork(ctx context.Context) error {
 
 	ce.log.Info("Starting block sync...", "height", startHeight-1) // -1 to agree with "from" in progress log, which is half open: (start,end]
 SYNC:
-	for {
+	for height <= upTo {
 		var blkID ktypes.Hash
 		var rawBlk []byte
 		var ci *ktypes.CommitInfo
@@ -136,6 +145,11 @@ SYNC:
 
 			if errors.Is(err, context.Canceled) {
 				return err
+			}
+
+			if upTo != math.MaxInt64 {
+				ce.log.Info("Could not get an announced block yet", "height", height, "error", err)
+				break SYNC // see catchUpToAnnounced
 			}
 
 			if errors.Is(err, types.ErrBlkNotFound) || errors.Is(err, types.ErrNotFound) {
@@ -183,6 +197,9 @@ SYNC:
 				pf.stop()
 			}
 			reject()
+			if upTo != math.MaxInt64 {
+				break SYNC // see catchUpToAnnounced
+			}
 			prefetchFrom(height)
 			select {
 			case <-ctx.Done():
@@ -190,6 +207,10 @@ SYNC:
 			case <-time.After(retrier.Duration()):
 			}
 			continue
+		}
+		if upTo != math.MaxInt64 && errors.Is(err, errRolledBack) {
+			ce.log.Warn("Could not apply an announced block yet", "height", height, "error", err)
+			break SYNC // see catchUpToAnnounced
 		}
 		if err != nil { // fatal
 			return fmt.Errorf("failed to apply block at height: %d: error: %w", height, err)

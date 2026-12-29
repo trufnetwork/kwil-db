@@ -370,11 +370,6 @@ func writeBlockByHeight(w io.Writer, hash types.Hash, ciBytes, rawBlk []byte, be
 func (n *Node) blkAnnStreamHandler(s network.Stream) {
 	defer s.Close()
 
-	if n.InCatchup() { // we are in catchup, don't accept new blocks
-		n.log.Debug("in catchup, not accepting new block announcement messages")
-		return
-	}
-
 	// Get configurable timeouts
 	blkGetTimeout := defaultBlkGetTimeout
 	annRespTimeout := defaultAnnRespTimeout
@@ -418,8 +413,8 @@ func (n *Node) blkAnnStreamHandler(s network.Stream) {
 	// that we already started executing, consensus engine will handle it.
 	if !n.ce.AcceptCommit(height, blkHash, hdr, ci, sig) {
 		// this either means that the ce already has the block or it is not
-		// ready to accept it yet.  In either case, we don't need to do anything
-		// here.
+		// ready to accept it yet, as in catch-up, and it will fetch the block
+		// itself.  In either case, we don't need to do anything here.
 		return
 	}
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -115,6 +116,14 @@ type ConsensusEngine struct {
 	haltChan     chan string        // can take a msg or reason for halting the network
 	resetChan    chan *resetMsg     // to reset the state of the consensus engine
 	bestHeightCh chan *discoveryMsg // to sync the leader with the network
+
+	// announced is the highest block announced that could not be taken when it
+	// was, and behind tells the event loop to catch up to it. See noteAnnounced.
+	// The other two are the event loop's own, for trying again.
+	announced   atomic.Int64
+	behind      chan struct{}
+	behindTimer *time.Timer
+	behindDelay time.Duration
 
 	// interfaces
 	db             DB
@@ -389,6 +398,7 @@ func New(cfg *Config) (*ConsensusEngine, error) {
 		newRound:         make(chan struct{}, 1),
 		newBlockProposal: make(chan struct{}, 1),
 		mempoolReadyChan: make(chan struct{}, 1),
+		behind:           make(chan struct{}, 1),
 
 		// interfaces
 		mempool:        cfg.Mempool,
@@ -594,6 +604,11 @@ func (ce *ConsensusEngine) runConsensusEventLoop(ctx context.Context) error {
 			err := ce.doCatchup(ctx)
 			if err != nil {
 				return fmt.Errorf("failed to do network catchup: %w", err)
+			}
+
+		case <-ce.behind:
+			if err := ce.catchUpToAnnounced(ctx); err != nil {
+				return fmt.Errorf("failed to catch up to an announced block: %w", err)
 			}
 
 		case <-reannounceTicker.C:
@@ -1028,6 +1043,59 @@ func (ce *ConsensusEngine) rebroadcastBlkProposal(ctx context.Context) {
 }
 
 func (ce *ConsensusEngine) doCatchup(ctx context.Context) error {
+	return ce.catchUpTo(ctx, math.MaxInt64)
+}
+
+// catchUpToAnnounced catches up to the highest block noteAnnounced has noted.
+// Peers announce a block before they have run it, and until then they do not
+// have it for a node that asks, so a catch-up that ends short of the block is
+// tried again after a delay. The event loop takes announced blocks meanwhile.
+// The delay doubles while there is no progress, and once it would be as long as
+// the catch-up timer's, the rest is left to that timer.
+func (ce *ConsensusEngine) catchUpToAnnounced(ctx context.Context) error {
+	if ce.behindTimer != nil {
+		ce.behindTimer.Stop()
+	}
+	if ce.role.Load() != types.RoleSentry {
+		return nil // a validator since the block was noted
+	}
+
+	start, announced := ce.lastCommitHeight(), ce.announced.Load()
+	if announced > start {
+		if err := ce.catchUpTo(ctx, announced); err != nil {
+			return err
+		}
+	}
+
+	height := ce.lastCommitHeight()
+	if height > start || height >= announced {
+		ce.behindDelay = 0
+	}
+	if height >= announced {
+		return nil
+	}
+
+	ce.behindDelay = max(2*ce.behindDelay, 250*time.Millisecond)
+	if ce.behindDelay >= ce.catchupTimeout {
+		ce.behindDelay = 0
+		ce.announced.CompareAndSwap(announced, 0) // the next announcement starts over
+		return nil
+	}
+	ce.behindTimer = time.AfterFunc(ce.behindDelay, ce.signalBehind)
+	return nil
+}
+
+// signalBehind has the event loop run catchUpToAnnounced.
+func (ce *ConsensusEngine) signalBehind() {
+	select {
+	case ce.behind <- struct{}{}:
+	default: // the event loop has yet to act on an earlier one
+	}
+}
+
+// catchUpTo fetches and applies the blocks up to the one at height upTo, or up
+// to the last one any peer has if that comes first.
+func (ce *ConsensusEngine) catchUpTo(ctx context.Context, upTo int64) error {
 	// status check, nodes halt here if the migration is completed
 	params := ce.blockProcessor.ConsensusParams()
 	if params.MigrationStatus == ktypes.MigrationCompleted {
@@ -1046,7 +1114,11 @@ func (ce *ConsensusEngine) doCatchup(ctx context.Context) error {
 		return nil
 	}
 
-	ce.log.Infof("No consensus messages received for %s, initiating network catchup.", ce.catchupTimeout)
+	if upTo == math.MaxInt64 {
+		ce.log.Infof("No consensus messages received for %s, initiating network catchup.", ce.catchupTimeout)
+	} else {
+		ce.log.Info("Catching up to an announced block", "height", ce.lastCommitHeight(), "announced", upTo)
+	}
 	ce.inSync.Store(true)
 	defer ce.inSync.Store(false) // going back to consensusEventLoop
 
@@ -1060,9 +1132,13 @@ func (ce *ConsensusEngine) doCatchup(ctx context.Context) error {
 		return err
 	}
 
-	err := ce.replayBlockFromNetwork(ctx)
+	err := ce.replayBlocks(ctx, upTo)
 	if err != nil {
 		return err
+	}
+
+	if upTo != math.MaxInt64 && ce.announced.Load() > ce.lastCommitHeight() {
+		return nil // a leader update for the next height would be too late
 	}
 
 	// apply the leader updates if any

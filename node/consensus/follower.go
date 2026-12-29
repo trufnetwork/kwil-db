@@ -121,6 +121,13 @@ func (ce *ConsensusEngine) AcceptCommit(height int64, blkID types.Hash, hdr *kty
 	ce.stateInfo.mtx.RLock()
 	defer ce.stateInfo.mtx.RUnlock()
 
+	// Neither a block that comes during catch-up nor one past the next height
+	// can be taken now, as when this node still runs the block before it.
+	if ce.inSync.Load() || height > ce.stateInfo.height+1 {
+		ce.noteAnnounced(height, blkID, hdr, ci)
+		return false
+	}
+
 	if ce.stateInfo.hasBlock.Load() == height { // ce is notified about the blkAnn message already
 		// that we processed correct proposal
 		if ce.stateInfo.blkProp != nil && ce.stateInfo.blkProp.blkHash == blkID {
@@ -171,6 +178,31 @@ func (ce *ConsensusEngine) AcceptCommit(height int64, blkID types.Hash, hdr *kty
 	// from the old leader, as the node has a different leader now. So accept the committed block as
 	// long as the block is accepted by the majority of the validators.
 	return true
+}
+
+// noteAnnounced has the event loop fetch an announced block that this node could
+// not take. A block is announced once, so it would otherwise be missing until
+// the catch-up timer fires, and every block after it would be past the next
+// height too. Any peer can send an announcement, so only one with the
+// validators' votes counts. A validator gets blocks as proposals, and leaves
+// this to the timer. Call it with ce.stateInfo.mtx held.
+func (ce *ConsensusEngine) noteAnnounced(height int64, blkID types.Hash, hdr *ktypes.BlockHeader, ci *ktypes.CommitInfo) {
+	noted := ce.announced.Load()
+	if ce.role.Load() != types.RoleSentry || height <= max(noted, ce.stateInfo.height) ||
+		hdr.Height != height || hdr.Hash() != blkID {
+		return
+	}
+	if err := ce.verifyVotes(ci, blkID); err != nil {
+		ce.log.Debug("Ignoring a block announcement", "height", height, "error", err)
+		return
+	}
+
+	for !ce.announced.CompareAndSwap(noted, height) {
+		if noted = ce.announced.Load(); height <= noted {
+			return // a later block was noted meanwhile
+		}
+	}
+	ce.signalBehind()
 }
 
 // ProcessBlockProposal is used by the validator's consensus engine to process the new block proposal message.
