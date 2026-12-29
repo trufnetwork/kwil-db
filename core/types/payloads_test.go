@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -435,6 +436,17 @@ func TestValidatorVoteIDs_MarshalUnmarshal(t *testing.T) {
 		var unmarshaled ValidatorVoteIDs
 		err := unmarshaled.UnmarshalBinary(buf.Bytes())
 		require.Error(t, err)
+	})
+
+	t.Run("more IDs than data", func(t *testing.T) {
+		buf := new(bytes.Buffer)
+		binary.Write(buf, binary.LittleEndian, uint16(vvidVersion))
+		binary.Write(buf, binary.LittleEndian, uint32(1<<20))
+
+		var unmarshaled ValidatorVoteIDs
+		err := unmarshaled.UnmarshalBinary(buf.Bytes())
+		require.ErrorIs(t, err, io.EOF)
+		require.Zero(t, cap(unmarshaled.ResolutionIDs), "room only for what the data can hold")
 	})
 
 	t.Run("invalid UUID data", func(t *testing.T) {

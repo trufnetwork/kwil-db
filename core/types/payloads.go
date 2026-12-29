@@ -1335,7 +1335,8 @@ func (v *ValidatorVoteIDs) UnmarshalBinary(bts []byte) error {
 	if err := binary.Read(buf, SerializationByteOrder, &length); err != nil {
 		return err
 	}
-	v.ResolutionIDs = make([]*UUID, 0, length) // to match MArshalBinary
+	// Empty and not nil, to match MarshalBinary. Each ID takes more than a byte.
+	v.ResolutionIDs = make([]*UUID, 0, min(int(length), buf.Len()))
 	for range length {
 		idBts, err := ReadBytes(buf)
 		if err != nil {

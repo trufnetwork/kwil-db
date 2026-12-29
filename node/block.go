@@ -42,6 +42,7 @@ import (
 // sample is taken in that order rather than at random. See orderPeers.
 const (
 	blkReadLimit          = 300_000_000
+	blkAnnReadLimit       = 1 << 20 // far more than a header and its votes take
 	defaultBlkGetTimeout  = 90 * time.Second
 	defaultBlkSendTimeout = 45 * time.Second
 	defaultBlkReqTimeout  = 2 * time.Second
@@ -388,7 +389,7 @@ func (n *Node) blkAnnStreamHandler(s network.Stream) {
 	defer cancel()
 
 	var reqMsg blockAnnMsg
-	if _, err := reqMsg.ReadFrom(s); err != nil {
+	if _, err := reqMsg.ReadFrom(io.LimitReader(s, blkAnnReadLimit)); err != nil {
 		n.log.Warn("bad blk ann request", "error", err)
 		return
 	}

@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -106,6 +107,14 @@ func TestBlockProp_MarshalUnmarshal(t *testing.T) {
 }
 
 func TestBlockProp_UnmarshalInvalidData(t *testing.T) {
+	// lengths is an empty proposal up to the lengths of its variable fields.
+	lengths := func(lens ...int64) []byte {
+		data := make([]byte, 8+2*types.HashLen+8)
+		for _, l := range lens {
+			data = binary.LittleEndian.AppendUint64(data, uint64(l))
+		}
+		return data
+	}
 	tests := []struct {
 		name    string
 		data    []byte
@@ -124,6 +133,11 @@ func TestBlockProp_UnmarshalInvalidData(t *testing.T) {
 		{
 			name:    "insufficient data",
 			data:    bytes.Repeat([]byte{1}, 8+2*types.HashLen+8+3),
+			wantErr: true,
+		},
+		{
+			name:    "public key length over the limit",
+			data:    append(lengths(0, 1001), make([]byte, 1001)...),
 			wantErr: true,
 		},
 	}
