@@ -77,9 +77,12 @@ type ConsensusEngine struct {
 	// applying. Zero or less fetches one at a time. See prefetcher.
 	prefetchBytes int64
 
-	genesisHeight int64                       // height of the genesis block
-	leader        crypto.PublicKey            // TODO: update with network param updates touching it
-	validatorSet  map[string]ktypes.Validator // key: hex encoded pubkey
+	genesisHeight int64            // height of the genesis block
+	leader        crypto.PublicKey // TODO: update with network param updates touching it
+
+	// validatorSet is keyed by hex encoded pubkey. It is replaced, never
+	// changed, with stateInfo.mtx held, for AcceptCommit to read.
+	validatorSet map[string]ktypes.Validator
 
 	// stores state machine state for the consensus engine
 	state  state
@@ -890,9 +893,9 @@ func (ce *ConsensusEngine) updateValidatorSetAndRole() {
 	}
 
 	// update the validator set
-	ce.validatorSet = make(map[string]ktypes.Validator)
+	validatorSet := make(map[string]ktypes.Validator)
 	for _, v := range valset {
-		ce.validatorSet[hex.EncodeToString(v.Identifier)] = ktypes.Validator{
+		validatorSet[hex.EncodeToString(v.Identifier)] = ktypes.Validator{
 			AccountID: ktypes.AccountID{
 				Identifier: v.Identifier,
 				KeyType:    v.KeyType,
@@ -900,6 +903,9 @@ func (ce *ConsensusEngine) updateValidatorSetAndRole() {
 			Power: v.Power,
 		}
 	}
+	ce.stateInfo.mtx.Lock()
+	ce.validatorSet = validatorSet
+	ce.stateInfo.mtx.Unlock()
 
 	// update the role if changed
 	ce.updateRole()

@@ -307,6 +307,22 @@ func (ce *ConsensusEngine) commit(ctx context.Context, syncing bool) (err error)
 	blkProp := ce.state.blkProp
 	height, appHash := ce.state.blkProp.height, ce.state.blockRes.appHash
 
+	// The votes are for the app hash, which covers the updates the block makes,
+	// but not for the commit info's own lists of them. With the app hash right,
+	// this node's results are the block's, and what the leader sends too.
+	if ci, res := ce.state.commitInfo, ce.state.blockRes; ci != nil {
+		if !res.paramUpdates.Equals(ci.ParamUpdates) {
+			ce.log.Warn("Received other parameter updates than the block makes, using its own", "height", height,
+				"received", ci.ParamUpdates, "computed", res.paramUpdates)
+		}
+		ce.state.commitInfo = &ktypes.CommitInfo{
+			AppHash:          ci.AppHash,
+			Votes:            ci.Votes,
+			ParamUpdates:     res.paramUpdates,
+			ValidatorUpdates: res.valUpdates,
+		}
+	}
+
 	var clearIntent bool
 	if ce.commitLog != nil {
 		if err := ce.commitLog.Record(height, blkProp.blkHash); err != nil {
@@ -387,11 +403,12 @@ func (ce *ConsensusEngine) commit(ctx context.Context, syncing bool) (err error)
 			"appHash", appHash.String(), "numTxs", blkProp.blk.Header.NumTxns)
 	}
 
+	// update the role of the node based on the final validator set at the end of the commit.
+	// This comes before the new height, since AcceptCommit checks the next block's votes with it.
+	ce.updateValidatorSetAndRole()
+
 	// update and reset the state fields
 	ce.nextState()
-
-	// update the role of the node based on the final validator set at the end of the commit.
-	ce.updateValidatorSetAndRole()
 
 	// reset the catchup timer as we have successfully processed a new block proposal
 	ce.catchupTicker.Reset(ce.catchupTimeout)
