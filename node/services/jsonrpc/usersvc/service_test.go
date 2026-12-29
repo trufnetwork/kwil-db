@@ -10,6 +10,7 @@ import (
 	jsonrpc "github.com/trufnetwork/kwil-db/core/rpc/json"
 	userjson "github.com/trufnetwork/kwil-db/core/rpc/json/user"
 	"github.com/trufnetwork/kwil-db/core/types"
+	"github.com/trufnetwork/kwil-db/node/types/sql"
 )
 
 func TestBroadcastRejectsMissingTx(t *testing.T) {
@@ -81,6 +82,49 @@ func TestAuthenticatedQueryRejectsMalformedParameter(t *testing.T) {
 					},
 				})
 			})
+			require.NotNil(t, rpcErr)
+			require.Equal(t, jsonrpc.ErrorInvalidParams, rpcErr.Code)
+		})
+	}
+}
+
+// noDB is a database whose read transactions can only be rolled back.
+type noDB struct{ DB }
+
+func (noDB) BeginDelayedReadTx() sql.OuterReadTx { return noTx{} }
+
+type noTx struct{ sql.OuterReadTx }
+
+func (noTx) Rollback(context.Context) error { return nil }
+
+// Every part of a request may be left out or null in its JSON.
+func TestRejectsRequestsWithMissingParts(t *testing.T) {
+	svc := &Service{log: log.DiscardLogger, db: noDB{}}
+	ctx := context.Background()
+
+	authnQuery := func(body *types.RawStatement) func() *jsonrpc.Error {
+		return func() *jsonrpc.Error {
+			_, rpcErr := svc.AuthenticatedQuery(ctx, &userjson.AuthenticatedQueryRequest{Body: body})
+			return rpcErr
+		}
+	}
+
+	for name, send := range map[string]func() *jsonrpc.Error{
+		"call without a body": func() *jsonrpc.Error {
+			_, rpcErr := svc.Call(ctx, &userjson.CallRequest{})
+			return rpcErr
+		},
+		"query with a null parameter": func() *jsonrpc.Error {
+			_, rpcErr := svc.Query(ctx, &userjson.QueryRequest{Params: map[string]*types.EncodedValue{"$p": nil}})
+			return rpcErr
+		},
+		"authenticated query without a body":              authnQuery(nil),
+		"authenticated query with a null parameter":       authnQuery(&types.RawStatement{Parameters: []*types.NamedValue{nil}}),
+		"authenticated query with a null parameter value": authnQuery(&types.RawStatement{Parameters: []*types.NamedValue{{Name: "$p"}}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var rpcErr *jsonrpc.Error
+			require.NotPanics(t, func() { rpcErr = send() })
 			require.NotNil(t, rpcErr)
 			require.Equal(t, jsonrpc.ErrorInvalidParams, rpcErr.Code)
 		})

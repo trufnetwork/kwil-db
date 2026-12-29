@@ -548,6 +548,9 @@ func (svc *Service) Query(ctx context.Context, req *userjson.QueryRequest) (*use
 
 	params := make(map[string]any)
 	for k, v := range req.Params {
+		if v == nil {
+			return nil, jsonrpc.NewError(jsonrpc.ErrorInvalidParams, "missing value for parameter "+k, nil)
+		}
 		var err error
 		params[k], err = v.Decode()
 		if err != nil {
@@ -578,6 +581,15 @@ func (svc *Service) Query(ctx context.Context, req *userjson.QueryRequest) (*use
 func (svc *Service) AuthenticatedQuery(ctx context.Context, req *userjson.AuthenticatedQueryRequest) (*userjson.QueryResponse, *jsonrpc.Error) {
 	ctxExec, cancel := context.WithTimeout(ctx, svc.readTxTimeout)
 	defer cancel()
+
+	if req.Body == nil {
+		return nil, jsonrpc.NewError(jsonrpc.ErrorInvalidParams, "missing body", nil)
+	}
+	for _, v := range req.Body.Parameters {
+		if v == nil || v.Value == nil {
+			return nil, jsonrpc.NewError(jsonrpc.ErrorInvalidParams, "missing parameter value", nil)
+		}
+	}
 
 	sigText, err := req.SigText()
 	if err != nil {
@@ -699,6 +711,10 @@ func engineError(err error) *jsonrpc.Error {
 }
 
 func unmarshalActionCall(req *userjson.CallRequest) (*types.ActionCall, *types.CallMessage, error) {
+	if req.Body == nil {
+		return nil, nil, errors.New("missing body")
+	}
+
 	var actionPayload types.ActionCall
 	err := actionPayload.UnmarshalBinary(req.Body.Payload)
 	if err != nil {
