@@ -31,6 +31,7 @@ import (
 	bridgeUtils "github.com/trufnetwork/kwil-db/node/exts/erc20-bridge/utils"
 	"github.com/trufnetwork/kwil-db/node/metrics"
 	"github.com/trufnetwork/kwil-db/node/migrations"
+	"github.com/trufnetwork/kwil-db/node/pg"
 	rpcserver "github.com/trufnetwork/kwil-db/node/services/jsonrpc"
 	"github.com/trufnetwork/kwil-db/node/services/jsonrpc/ratelimit"
 	"github.com/trufnetwork/kwil-db/node/types/sql"
@@ -75,6 +76,7 @@ var _ metrics.RPCMetrics = metrics.RPC // var mets, when needed
 type Service struct {
 	log             log.Logger
 	readTxTimeout   time.Duration
+	maxReadSize     int // bytes, 0 for no limit
 	blockAgeThresh  time.Duration
 	privateMode     bool
 	challengeExpiry time.Duration
@@ -99,6 +101,7 @@ type DB interface {
 
 type serviceCfg struct {
 	readTxTimeout      time.Duration
+	maxReadSize        int
 	privateMode        bool
 	challengeExpiry    time.Duration
 	challengeRateLimit float64 // challenge requests/sec, sustained
@@ -113,6 +116,14 @@ type Opt func(*serviceCfg)
 func WithReadTxTimeout(timeout time.Duration) Opt {
 	return func(cfg *serviceCfg) {
 		cfg.readTxTimeout = timeout
+	}
+}
+
+// WithMaxReadSize limits the bytes that one Query or Call request may read, and
+// the size of its answer. 0 is no limit.
+func WithMaxReadSize(maxBytes int) Opt {
+	return func(cfg *serviceCfg) {
+		cfg.maxReadSize = maxBytes
 	}
 }
 
@@ -163,6 +174,7 @@ func NewService(db DB, engine EngineReader, chainClient BlockchainTransactor,
 	svc := &Service{
 		log:              logger,
 		readTxTimeout:    cfg.readTxTimeout,
+		maxReadSize:      cfg.maxReadSize,
 		blockAgeThresh:   cfg.blockAgeThresh,
 		engine:           engine,
 		nodeApp:          nodeApp,
@@ -535,7 +547,7 @@ func (svc *Service) EstimatePrice(ctx context.Context, req *userjson.EstimatePri
 }
 
 func (svc *Service) Query(ctx context.Context, req *userjson.QueryRequest) (*userjson.QueryResponse, *jsonrpc.Error) {
-	ctxExec, cancel := context.WithTimeout(ctx, svc.readTxTimeout)
+	ctxExec, cancel := context.WithTimeout(pg.WithReadLimit(ctx, svc.maxReadSize), svc.readTxTimeout)
 	defer cancel()
 
 	if svc.privateMode {
@@ -558,7 +570,7 @@ func (svc *Service) Query(ctx context.Context, req *userjson.QueryRequest) (*use
 		}
 	}
 
-	r := &rowReader{}
+	r := &rowReader{max: svc.maxReadSize}
 	err := svc.engine.Execute(&common.EngineContext{
 		TxContext: &common.TxContext{
 			Ctx: ctxExec,
@@ -579,7 +591,7 @@ func (svc *Service) Query(ctx context.Context, req *userjson.QueryRequest) (*use
 }
 
 func (svc *Service) AuthenticatedQuery(ctx context.Context, req *userjson.AuthenticatedQueryRequest) (*userjson.QueryResponse, *jsonrpc.Error) {
-	ctxExec, cancel := context.WithTimeout(ctx, svc.readTxTimeout)
+	ctxExec, cancel := context.WithTimeout(pg.WithReadLimit(ctx, svc.maxReadSize), svc.readTxTimeout)
 	defer cancel()
 
 	if req.Body == nil {
@@ -617,7 +629,7 @@ func (svc *Service) AuthenticatedQuery(ctx context.Context, req *userjson.Authen
 	readTx := svc.db.BeginDelayedReadTx()
 	defer readTx.Rollback(ctx)
 
-	r := &rowReader{}
+	r := &rowReader{max: svc.maxReadSize}
 	err = svc.engine.Execute(&common.EngineContext{
 		TxContext: txCtx}, readTx, req.Body.Statement, params, r.read)
 	if err != nil {
@@ -767,7 +779,7 @@ func (svc *Service) Call(ctx context.Context, req *userjson.CallRequest) (*userj
 		args[i] = argVal
 	}
 
-	ctxExec, cancel := context.WithTimeout(ctx, svc.readTxTimeout)
+	ctxExec, cancel := context.WithTimeout(pg.WithReadLimit(ctx, svc.maxReadSize), svc.readTxTimeout)
 	defer cancel()
 
 	txContext, jsonRPCErr := svc.txCtx(ctxExec, msg.Sender, msg.AuthType)
@@ -783,7 +795,7 @@ func (svc *Service) Call(ctx context.Context, req *userjson.CallRequest) (*userj
 	}
 	defer readTx.Rollback(ctx)
 
-	r := &rowReader{}
+	r := &rowReader{max: svc.maxReadSize}
 	callRes, err := svc.engine.Call(&common.EngineContext{TxContext: txContext}, readTx, body.Namespace, body.Action, args, r.read)
 	if err != nil {
 		return nil, engineError(err)
@@ -804,7 +816,42 @@ func (svc *Service) Call(ctx context.Context, req *userjson.CallRequest) (*userj
 
 // rowReader is a helper struct that writes data for a query response
 type rowReader struct {
-	qr types.QueryResult
+	qr   types.QueryResult
+	max  int // bytes, 0 for no limit
+	size int
+}
+
+// jsonSize is about how many bytes v and a comma take in the JSON answer.
+func jsonSize(v any) int {
+	switch v := v.(type) {
+	case string:
+		n := len(v) + 3 // quotes and comma
+		for i := range len(v) {
+			switch c := v[i]; {
+			case c < ' ', c == '<', c == '>', c == '&':
+				n += 5 // written as \u003c
+			case c == 0xe2:
+				n += 3 // may start U+2028, written as \u2028
+			case c == '"', c == '\\':
+				n++
+			}
+		}
+		return n
+	case *types.Decimal:
+		return len(v.String()) + 3 // quotes and comma
+	case []*string:
+		n := 3 // brackets and comma
+		for _, s := range v {
+			if s != nil {
+				n += jsonSize(*s)
+			} else {
+				n += 5
+			}
+		}
+		return n
+	}
+	b, _ := json.Marshal(v)
+	return len(b) + 1
 }
 
 func (r *rowReader) read(row *common.Row) error {
@@ -833,6 +880,16 @@ func (r *rowReader) read(row *common.Row) error {
 			vals[i] = arr
 		default:
 			vals[i] = v
+		}
+	}
+
+	if r.max > 0 {
+		r.size += 64 + 32*len(vals) // the same extra as in node/pg
+		for _, v := range vals {
+			r.size += jsonSize(v)
+		}
+		if r.size > r.max {
+			return pg.ErrReadTooLarge
 		}
 	}
 

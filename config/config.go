@@ -328,6 +328,7 @@ func DefaultConfig() *Config {
 			Pass:          "",
 			DBName:        "kwild",
 			ReadTxTimeout: types.Duration(45 * time.Second),
+			MaxReadSize:   64_000_000,
 			MaxConns:      60,
 		},
 		RPC: RPCConfig{
@@ -498,6 +499,7 @@ type DBConfig struct {
 	Pass          string         `toml:"pass" comment:"postgres password if required for the user and host"`
 	DBName        string         `toml:"dbname" comment:"postgres database name"`
 	ReadTxTimeout types.Duration `toml:"read_timeout" comment:"timeout on read transactions from user RPC calls and queries"`
+	MaxReadSize   int            `toml:"max_read_size" comment:"most bytes one user RPC call or query may read, with a little extra counted for each row and value (0 for no limit). One row may use at most a quarter of it."`
 	MaxConns      uint32         `toml:"max_connections" comment:"maximum number of DB connections to permit"`
 }
 

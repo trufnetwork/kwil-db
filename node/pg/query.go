@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/trufnetwork/kwil-db/node/types/sql"
 )
@@ -252,14 +253,77 @@ func queryTx(ctx context.Context, oidToDataType map[uint32]*datatype, dbTx txBeg
 	return resSet, err
 }
 
+// ErrReadTooLarge is returned by a query that passes the limit WithReadLimit set.
+var ErrReadTooLarge = errors.New("the result is larger than this node allows for one read, ask for fewer rows")
+
+type readLimitKey struct{}
+
+// readLimit is what the queries of one read may still use, and the most that
+// one row may use.
+type readLimit struct{ left, row int }
+
+// WithReadLimit limits how many bytes the engine queries that run with the
+// returned context may read, all together. One row may use at most a quarter of it.
+//
+// It is only for reads of RPC users. Each node sets its own limit, so never use
+// it for block execution, mempool checks, genesis, migrations, the bridge signer
+// or the jobs of extensions.
+func WithReadLimit(ctx context.Context, maxBytes int) context.Context {
+	if maxBytes <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, readLimitKey{}, &readLimit{left: maxBytes, row: maxBytes / 4})
+}
+
 func queryRowFunc(ctx context.Context, conn *pgx.Conn, stmt string,
 	scans []any, fn func() error, args ...any) error {
-	rows, _ := conn.Query(ctx, stmt, args...)
+	var rows pgx.Rows
+	if lim, ok := ctx.Value(readLimitKey{}).(*readLimit); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+
+		// Refuse a row that is too large before it is read. The minimum leaves
+		// room for the other messages of Postgres, such as an error. Other users
+		// of the pool get this connection next, so take the limit off again.
+		frontend := conn.PgConn().Frontend()
+		frontend.SetMaxBodyLen(max(min(lim.left, lim.row), 64<<10))
+		defer frontend.SetMaxBodyLen(0)
+
+		next := fn
+		fn = func() error {
+			lim.left -= rowSize(rows.RawValues(), scans)
+			if lim.left < 0 {
+				cancel() // or closing rows reads all that are left
+				return ErrReadTooLarge
+			}
+			return next()
+		}
+	}
+
+	rows, _ = conn.Query(ctx, stmt, args...)
 	_, err := pgx.ForEachRow(rows, scans, fn)
+	var tooLong *pgproto3.ExceededMaxBodyLenErr
+	if errors.As(err, &tooLong) {
+		return ErrReadTooLarge
+	}
 	if sql.IsFatalDBError(err) {
 		err = errors.Join(err, sql.ErrDBFailure)
 	}
 	return err
+}
+
+// rowSize is about how much memory a row takes: the bytes Postgres sent, and
+// what Go adds for the row, each value and each array element.
+func rowSize(raw [][]byte, scans []any) int {
+	n := 64
+	for i, b := range raw {
+		n += 32 + len(b)
+		if arr, ok := scans[i].(interface{ Len() int32 }); ok {
+			n += 64 * int(arr.Len())
+		}
+	}
+	return n
 }
 
 // QueryRowFunc will attempt to execute an SQL statement, handling the rows and

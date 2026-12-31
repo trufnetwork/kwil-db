@@ -132,6 +132,7 @@ func buildServer(ctx context.Context, d *coreDependencies) *server {
 	rpcSvcLogger := d.logger.New("USER")
 	jsonRPCTxSvc := usersvc.NewService(db, e, node, bp, vs, migrator, rpcSvcLogger,
 		usersvc.WithReadTxTimeout(time.Duration(d.cfg.DB.ReadTxTimeout)),
+		usersvc.WithMaxReadSize(d.cfg.DB.MaxReadSize),
 		usersvc.WithPrivateMode(d.cfg.RPC.Private),
 		usersvc.WithChallengeExpiry(time.Duration(d.cfg.RPC.ChallengeExpiry)),
 		usersvc.WithChallengeRateLimit(d.cfg.RPC.ChallengeRateLimit),

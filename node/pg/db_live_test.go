@@ -178,6 +178,64 @@ func TestQueryRowFunc(t *testing.T) {
 	}
 }
 
+func TestReadLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	db, err := NewPool(ctx, &cfg.PoolConfig)
+	require.NoError(t, err)
+	defer db.Close()
+
+	const limit = 1_000_000
+	// more than a quarter of the limit
+	const largeRow = `SELECT repeat('a', 300000)`
+	// A row of 100 letters counts as 196 bytes.
+	rows := func(n int) string {
+		return fmt.Sprintf(`SELECT repeat('a', 100) FROM generate_series(1, %d)`, n)
+	}
+	read := func(ctx context.Context, tx sql.Executor, stmt string) error {
+		var s string
+		return QueryRowFunc(ctx, tx, stmt, []any{&s}, func() error { return nil }, QueryModeExec)
+	}
+
+	for _, tt := range []struct {
+		name    string
+		before  string // a read that passes, on the same limit
+		stmt    string
+		wantErr error
+	}{
+		{name: "under the limit", stmt: rows(3000)},
+		{name: "over the limit", stmt: rows(6000), wantErr: ErrReadTooLarge},
+		{name: "one large value", stmt: largeRow, wantErr: ErrReadTooLarge},
+		{name: "two reads on one limit", before: rows(3000), stmt: rows(3000), wantErr: ErrReadTooLarge},
+		{name: "the rows after the limit are not read", wantErr: ErrReadTooLarge,
+			stmt: `SELECT repeat('a', 100) FROM generate_series(1, 30000) a CROSS JOIN generate_series(1, 30000) b`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tx, err := db.BeginReadTx(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback(ctx)
+
+			limited := WithReadLimit(ctx, limit)
+			if tt.before != "" {
+				require.NoError(t, read(limited, tx, tt.before))
+			}
+			require.ErrorIs(t, read(limited, tx, tt.stmt), tt.wantErr)
+			require.NoError(t, ctx.Err(), "the read ran until the timeout")
+		})
+	}
+
+	// A connection serves reads without a limit after one with a limit.
+	t.Run("no limit is left on the connection", func(t *testing.T) {
+		tx, err := db.BeginReadTx(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback(ctx)
+
+		require.NoError(t, read(WithReadLimit(ctx, limit), tx, rows(1)))
+		require.NoError(t, read(ctx, tx, largeRow))
+	})
+}
+
 func TestNULL(t *testing.T) {
 	ctx := context.Background()
 
