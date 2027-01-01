@@ -275,6 +275,18 @@ func WithReadLimit(ctx context.Context, maxBytes int) context.Context {
 	return context.WithValue(ctx, readLimitKey{}, &readLimit{left: maxBytes, row: maxBytes / 4})
 }
 
+// CountRead takes n bytes off the limit that WithReadLimit set, for what a read
+// keeps in memory without a query. It does nothing when there is no limit.
+func CountRead(ctx context.Context, n int) error {
+	if lim, ok := ctx.Value(readLimitKey{}).(*readLimit); ok {
+		lim.left -= n
+		if lim.left < 0 {
+			return ErrReadTooLarge
+		}
+	}
+	return nil
+}
+
 func queryRowFunc(ctx context.Context, conn *pgx.Conn, stmt string,
 	scans []any, fn func() error, args ...any) error {
 	var rows pgx.Rows

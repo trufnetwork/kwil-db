@@ -4,6 +4,7 @@ package usersvc
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,6 +90,15 @@ func TestReadLimit(t *testing.T) {
 				RETURN NEXT $i;
 			}
 		};`,
+		`CREATE ACTION write_messages($rows INT8, $message TEXT) PUBLIC VIEW {
+			$n := 0;
+			for $row in SELECT null::int8 AS a FROM items WHERE id <= $rows {
+				$n := $n + 1;
+			}
+			for $i in 1..3 {
+				notice($message);
+			}
+		};`,
 	}
 	for _, r := range reads {
 		stmts = append(stmts, `CREATE ACTION `+r.name+`() PUBLIC VIEW RETURNS TABLE(`+r.returns+`) { RETURN `+r.stmt+`; };`)
@@ -148,5 +158,24 @@ func TestReadLimit(t *testing.T) {
 		arg, err := types.EncodeValue(tt.arg)
 		require.NoError(t, err)
 		check(t, tt.refused, call(tt.action, arg))
+	}
+
+	// the messages of an action count too
+	for _, tt := range []struct {
+		rows    int64
+		char    string
+		refused bool
+	}{
+		{1, "a", false},
+		// refused together with the rows that the action reads
+		{5000, "a", true},
+		// refused for the size of their JSON
+		{1, `"`, true},
+	} {
+		rows, err := types.EncodeValue(tt.rows)
+		require.NoError(t, err)
+		message, err := types.EncodeValue(strings.Repeat(tt.char, 300_000))
+		require.NoError(t, err)
+		check(t, tt.refused, call("write_messages", rows, message))
 	}
 }

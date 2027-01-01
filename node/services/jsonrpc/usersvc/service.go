@@ -807,9 +807,14 @@ func (svc *Service) Call(ctx context.Context, req *userjson.CallRequest) (*userj
 		execErr = &e2
 	}
 
+	logs := callRes.FormatLogs()
+	if r.max > 0 && r.size+jsonSize(logs)+jsonSize(execErr) > r.max {
+		return nil, engineError(pg.ErrReadTooLarge)
+	}
+
 	return &userjson.CallResponse{
 		QueryResult: &r.qr,
-		Logs:        callRes.FormatLogs(),
+		Logs:        logs,
 		Error:       execErr,
 	}, nil
 }
