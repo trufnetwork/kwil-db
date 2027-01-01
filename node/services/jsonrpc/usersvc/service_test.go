@@ -2,6 +2,7 @@ package usersvc
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -129,4 +130,33 @@ func TestRejectsRequestsWithMissingParts(t *testing.T) {
 			require.Equal(t, jsonrpc.ErrorInvalidParams, rpcErr.Code)
 		})
 	}
+}
+
+// The size counted for a value is never less than its JSON and a comma.
+func TestJSONSize(t *testing.T) {
+	text := `a <b> & "c" \`
+	dec, err := types.ParseDecimalExplicit("-0.123456", 6, 6)
+	require.NoError(t, err)
+
+	for _, v := range []any{
+		nil,
+		true,
+		"",
+		text,
+		"\n\x01",
+		"\u2028",
+		dec,
+		[]byte{1, 2, 3},
+		[]*string{&text, nil},
+		[]*types.Decimal{dec, nil},
+	} {
+		b, err := json.Marshal(v)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, jsonSize(v), len(b)+1, "%T %s", v, b)
+	}
+
+	// The type of a sum has 1000 digits, only those in its text count.
+	sum, err := types.ParseDecimalExplicit("125", 1000, 0)
+	require.NoError(t, err)
+	require.Equal(t, len(`"125",`), jsonSize(sum))
 }

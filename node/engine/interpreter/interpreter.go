@@ -1125,6 +1125,9 @@ func funcDefToExecutable(funcName string, funcDef *engine.ScalarFunctionDefiniti
 				if !args[0].Null() {
 					log = args[0].RawValue().(string)
 				}
+				if err := pg.CountRead(e.engineCtx.TxContext.Ctx, 32+len(log)); err != nil {
+					return err
+				}
 				*e.logs = append(*e.logs, log)
 				return nil
 			}
