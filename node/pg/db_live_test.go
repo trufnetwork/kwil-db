@@ -200,6 +200,7 @@ func TestReadLimit(t *testing.T) {
 
 	for _, tt := range []struct {
 		name    string
+		limit   int    // default limit
 		before  string // a read that passes, on the same limit
 		stmt    string
 		wantErr error
@@ -207,6 +208,8 @@ func TestReadLimit(t *testing.T) {
 		{name: "under the limit", stmt: rows(3000)},
 		{name: "over the limit", stmt: rows(6000), wantErr: ErrReadTooLarge},
 		{name: "one large value", stmt: largeRow, wantErr: ErrReadTooLarge},
+		{name: "one value over a quarter of a small limit", limit: 100_000,
+			stmt: `SELECT repeat('a', 30000)`, wantErr: ErrReadTooLarge},
 		{name: "two reads on one limit", before: rows(3000), stmt: rows(3000), wantErr: ErrReadTooLarge},
 		{name: "the rows after the limit are not read", wantErr: ErrReadTooLarge,
 			stmt: `SELECT repeat('a', 100) FROM generate_series(1, 30000) a CROSS JOIN generate_series(1, 30000) b`},
@@ -216,7 +219,7 @@ func TestReadLimit(t *testing.T) {
 			require.NoError(t, err)
 			defer tx.Rollback(ctx)
 
-			limited := WithReadLimit(ctx, limit)
+			limited := WithReadLimit(ctx, cmp.Or(tt.limit, limit))
 			if tt.before != "" {
 				require.NoError(t, read(limited, tx, tt.before))
 			}

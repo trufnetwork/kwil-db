@@ -304,8 +304,9 @@ func queryRowFunc(ctx context.Context, conn *pgx.Conn, stmt string,
 
 		next := fn
 		fn = func() error {
-			lim.left -= rowSize(rows.RawValues(), scans)
-			if lim.left < 0 {
+			size := rowSize(rows.RawValues(), scans)
+			lim.left -= size
+			if size > lim.row || lim.left < 0 {
 				cancel() // or closing rows reads all that are left
 				return ErrReadTooLarge
 			}
